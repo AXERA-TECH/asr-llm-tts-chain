@@ -215,6 +215,7 @@ class AxRuntime {
   AxRuntime() {
     if (AX_SYS_Init() != 0) throw std::runtime_error("AX_SYS_Init failed for CAMPPlus");
     sys_ = true; AX_ENGINE_NPU_ATTR_T attr{};
+    attr.eHardMode = AX_ENGINE_VIRTUAL_NPU_BIG_LITTLE;
     if (AX_ENGINE_Init(&attr) != 0) { AX_SYS_Deinit(); sys_ = false; throw std::runtime_error("AX_ENGINE_Init failed for CAMPPlus"); }
     engine_ = true;
   }
@@ -224,7 +225,9 @@ class AxRuntime {
 
 class AxModel {
  public:
-  explicit AxModel(const std::string& path) { Init(path); }
+  explicit AxModel(const std::string& path) {
+    try { Init(path); } catch (...) { Release(); throw; }
+  }
   ~AxModel() { Release(); }
   std::vector<float> Embed(const std::vector<int16_t>& pcm);
  private:
@@ -238,7 +241,15 @@ void AxModel::Init(const std::string& path) {
   std::ifstream f(path, std::ios::binary); if (!f) throw std::runtime_error("cannot open CAMPPlus model: " + path);
   f.seekg(0, std::ios::end); const auto n = f.tellg(); f.seekg(0);
   std::vector<char> model(static_cast<std::size_t>(n)); f.read(model.data(), n);
-  if (AX_ENGINE_CreateHandle(&handle_, model.data(), static_cast<AX_U32>(model.size())) != 0 || !handle_ ||
+  AX_ENGINE_NPU_SET_T affinity = 0;
+  AX_ENGINE_MODEL_TYPE_T type{};
+  AX_ENGINE_HANDLE_EXTRA_T extra{};
+  AX_S8 name[] = "campplus";
+  extra.pName = name;
+  if (AX_ENGINE_CreateHandleV2(&handle_, model.data(), static_cast<AX_U32>(model.size()), &extra) != 0 || !handle_ ||
+      AX_ENGINE_GetHandleModelType(handle_, &type) != 0 || type != AX_ENGINE_MODEL_TYPE0 ||
+      AX_ENGINE_SetAffinity(handle_, 0x2U) != 0 ||
+      AX_ENGINE_GetAffinity(handle_, &affinity) != 0 || affinity != 0x2U ||
       AX_ENGINE_CreateContext(handle_) != 0 || AX_ENGINE_GetIOInfo(handle_, &info_) != 0) throw std::runtime_error("CAMPPlus AX model init failed");
   io_.nInputSize = info_->nInputSize; io_.nOutputSize = info_->nOutputSize;
   io_.pInputs = new AX_ENGINE_IO_BUFFER_T[io_.nInputSize]{}; io_.pOutputs = new AX_ENGINE_IO_BUFFER_T[io_.nOutputSize]{};

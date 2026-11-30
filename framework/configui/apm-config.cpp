@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -15,6 +16,21 @@
 
 namespace apm_example {
 namespace {
+
+bool SameLockFile(const std::string& first, const std::string& second) {
+  namespace fs = std::filesystem;
+  if (first == second) return true;
+  std::error_code first_error, second_error;
+  const auto first_absolute = fs::absolute(first, first_error);
+  const auto second_absolute = fs::absolute(second, second_error);
+  if (!first_error && !second_error) {
+    const auto first_path = fs::weakly_canonical(first_absolute, first_error);
+    const auto second_path = fs::weakly_canonical(second_absolute, second_error);
+    if (!first_error && !second_error && first_path == second_path) return true;
+  }
+  std::error_code error;
+  return fs::equivalent(first, second, error);
+}
 
 std::string Trim(const std::string& value) {
   const auto first = std::find_if_not(value.begin(), value.end(), [](char c) {
@@ -223,10 +239,8 @@ bool ValidateApmConfig(const AppConfig& c, std::string* error);
 
 bool ValidateAppConfig(const AppConfig& c, std::string* error) {
   if (!ValidateApmConfig(c, error)) return false;
-  if (c.fastenhance.npu_core != 0 || c.kws.npu_core != 0 ||
-      c.vad.npu_core != 0 ||
-      c.asr.npu_core != 1 || c.hojo_tts.npu_core != 1) {
-    *error = "FastEnhance/KWS/TEN-VAD must use NPU1; SenseVoice/Hojo must use the NPU2 slot";
+  if (c.asr.npu_core != 1 || (c.hojo_tts.enabled && c.hojo_tts.npu_core != 0)) {
+    *error = "SenseVoice requires NPU2 and Hojo requires NPU1";
     return false;
   }
   if (c.kws.model_path.empty() || c.kws.frontend_path.empty() ||
@@ -291,7 +305,7 @@ bool ValidateAppConfig(const AppConfig& c, std::string* error) {
     return false;
   }
   if (c.hojo_tts.runner.empty() || c.hojo_tts.model_path.empty() ||
-      c.hojo_tts.output_dir.empty() ||
+      c.hojo_tts.output_dir.empty() || c.hojo_tts.npu_lock_file.empty() ||
       c.hojo_tts.english_voice < 0 || c.hojo_tts.english_voice > 12 ||
       c.hojo_tts.chinese_voice < 13 || c.hojo_tts.chinese_voice > 14 ||
       c.hojo_tts.max_new_tokens <= 0 ||
@@ -303,8 +317,30 @@ bool ValidateAppConfig(const AppConfig& c, std::string* error) {
     *error = "Hojo TTS paths/voices/generation/playback values are invalid";
     return false;
   }
-  if (c.hojo_tts.enabled && !c.llm.enabled) {
-    *error = "Hojo TTS requires the Qwen3 LLM FIFO to be enabled";
+  if (c.m5_tts.text_normalization &&
+      (c.m5_tts.normalizer_library.empty() || c.m5_tts.normalizer_model_dir.empty())) {
+    if (error) *error = "m5_tts text normalization requires library and model paths";
+    return false;
+  }
+  if (c.m5_tts.runner.empty() || c.m5_tts.model_path.empty() ||
+      c.m5_tts.prompt_wav.empty() || c.m5_tts.prompt_text.empty() ||
+      c.m5_tts.npu_lock_file.empty() ||
+      c.m5_tts.output_dir.empty() || c.m5_tts.max_frames < 1 ||
+      c.m5_tts.max_frames > 250 || !std::isfinite(c.m5_tts.playback_gain) ||
+      c.m5_tts.playback_gain < 0.0f || c.m5_tts.playback_gain > 4.0f) {
+    *error = "invalid M5-TTS configuration";
+    return false;
+  }
+  if (SameLockFile(c.LittleLock(), c.llm.npu_lock_file)) {
+    *error = "NPU1 and NPU2 locks must point to different files";
+    return false;
+  }
+  if (c.EnabledTtsCount() > 1) {
+    *error = "Hojo and M5-TTS are mutually exclusive";
+    return false;
+  }
+  if (c.EnabledTtsCount() && !c.llm.enabled) {
+    *error = "TTS requires the Qwen3 LLM FIFO to be enabled";
     return false;
   }
   return true;
@@ -445,7 +481,11 @@ bool LoadAppConfig(const std::string& path,
       "llm.presence_penalty", "llm.thinking_mode", "llm.reset_context",
       "llm.stream_tokens", "llm.queue_capacity", "llm.output_file",
       "llm.npu_lock_file",
-      "hojo_tts.enabled", "hojo_tts.runner", "hojo_tts.model_path",
+      "m5_tts.enabled", "m5_tts.runner", "m5_tts.model_path",
+      "m5_tts.npu_lock_file", "m5_tts.prompt_wav", "m5_tts.prompt_text", "m5_tts.max_frames",
+      "m5_tts.text_normalization", "m5_tts.normalizer_library", "m5_tts.normalizer_model_dir",
+      "m5_tts.keep_wav", "m5_tts.output_dir", "m5_tts.playback_gain",
+      "hojo_tts.enabled", "hojo_tts.runner", "hojo_tts.model_path", "hojo_tts.npu_lock_file",
       "hojo_tts.english_voice", "hojo_tts.chinese_voice",
       "hojo_tts.max_new_tokens",
       "hojo_tts.queue_capacity", "hojo_tts.keep_wav",
@@ -577,9 +617,23 @@ bool LoadAppConfig(const std::string& path,
   GET_NUM("llm.queue_capacity", c->llm.queue_capacity);
   GET_STRING("llm.output_file", c->llm.output_file);
   GET_STRING("llm.npu_lock_file", c->llm.npu_lock_file);
+  GET_BOOL("m5_tts.enabled", c->m5_tts.enabled);
+  GET_STRING("m5_tts.runner", c->m5_tts.runner);
+  GET_BOOL("m5_tts.text_normalization", c->m5_tts.text_normalization);
+  GET_STRING("m5_tts.normalizer_library", c->m5_tts.normalizer_library);
+  GET_STRING("m5_tts.normalizer_model_dir", c->m5_tts.normalizer_model_dir);
+  GET_STRING("m5_tts.model_path", c->m5_tts.model_path);
+  GET_STRING("m5_tts.npu_lock_file", c->m5_tts.npu_lock_file);
+  GET_STRING("m5_tts.prompt_wav", c->m5_tts.prompt_wav);
+  GET_STRING("m5_tts.prompt_text", c->m5_tts.prompt_text);
+  GET_NUM("m5_tts.max_frames", c->m5_tts.max_frames);
+  GET_BOOL("m5_tts.keep_wav", c->m5_tts.keep_wav);
+  GET_STRING("m5_tts.output_dir", c->m5_tts.output_dir);
+  GET_NUM("m5_tts.playback_gain", c->m5_tts.playback_gain);
   GET_BOOL("hojo_tts.enabled", c->hojo_tts.enabled);
   GET_STRING("hojo_tts.runner", c->hojo_tts.runner);
   GET_STRING("hojo_tts.model_path", c->hojo_tts.model_path);
+  GET_STRING("hojo_tts.npu_lock_file", c->hojo_tts.npu_lock_file);
   GET_NUM("hojo_tts.english_voice", c->hojo_tts.english_voice);
   GET_NUM("hojo_tts.chinese_voice", c->hojo_tts.chinese_voice);
   GET_NUM("hojo_tts.max_new_tokens", c->hojo_tts.max_new_tokens);

@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <vector>
+#include <memory>
+
+namespace cpu_inference { class FloatModel; }
 
 class FastEnhancer {
 public:
@@ -33,12 +35,7 @@ private:
     void istft(const float* spectrum, float* output);
     bool fail(const std::string& message);
 
-    void* handle_ = nullptr;
-    void* io_ = nullptr;
-    bool system_initialized_ = false;
-    bool engine_initialized_ = false;
-    bool loaded_ = false;
-    std::vector<std::uint8_t> model_data_;
+    std::unique_ptr<cpu_inference::FloatModel> model_;
     std::array<float, kNfft> window_{};
     std::array<float, kNfft> inverse_window_{};
     std::array<float, kCacheLength> stft_cache_{};

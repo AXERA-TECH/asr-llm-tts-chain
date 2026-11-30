@@ -29,6 +29,22 @@ struct ax_runner_ax650_handle_t
     std::vector<AX_ENGINE_IO_T> io_data;
 };
 
+#ifdef AX_AUDIO_QWEN_NPU2
+static bool bind_qwen_npu2(AX_ENGINE_HANDLE handle)
+{
+    AX_ENGINE_MODEL_TYPE_T type{};
+    AX_ENGINE_NPU_SET_T affinity{};
+    if (AX_ENGINE_GetHandleModelType(handle, &type) != 0 || type != AX_ENGINE_MODEL_TYPE1 ||
+        AX_ENGINE_SetAffinity(handle, 0x1) != 0 ||
+        AX_ENGINE_GetAffinity(handle, &affinity) != 0 || affinity != 0x1)
+    {
+        ALOGE("Qwen requires an NPU2/BIG model bound to affinity 0x1");
+        return false;
+    }
+    return true;
+}
+#endif
+
 // 辅助：分配 IO 结构体数组（不分配物理内存）
 static int prepare_io_struct_only(AX_ENGINE_IO_INFO_T *info, AX_ENGINE_IO_T *io_data)
 {
@@ -499,6 +515,13 @@ int ax_runner_ax650::init(char *model_buffer, size_t model_size, int /*devid*/)
         m_handle = nullptr;
         return ret;
     }
+#ifdef AX_AUDIO_QWEN_NPU2
+    if (!bind_qwen_npu2(m_handle->handle))
+    {
+        deinit();
+        return -1;
+    }
+#endif
     ret = AX_ENGINE_CreateContextV2(m_handle->handle, &m_handle->context);
     if (ret != 0)
     {
@@ -562,6 +585,13 @@ int ax_runner_ax650::load_handle_reuse_io(const char *model_file, int /*devid*/)
         return ret;
     }
 
+#ifdef AX_AUDIO_QWEN_NPU2
+    if (!bind_qwen_npu2(m_handle->handle))
+    {
+        unload_handle_keep_io();
+        return -1;
+    }
+#endif
     ret = AX_ENGINE_CreateContextV2(m_handle->handle, &m_handle->context);
     if (ret != 0)
     {

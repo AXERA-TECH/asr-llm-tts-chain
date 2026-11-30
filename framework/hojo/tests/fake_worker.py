@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Model-free protocol fixture. Logs observable scheduling and overlap."""
 import fcntl
+import json
 import os
 from pathlib import Path
 import shlex
@@ -18,13 +19,13 @@ def event(text):
         f.write(text + '\n')
 
 
-def assert_cell_locked():
-    with (root / 'npu.lock').open('r') as lock:
+def assert_locked(name='npu.lock'):
+    with (root / name).open('r') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        raise AssertionError('Cell released its cross-process NPU lock early')
+        raise AssertionError(f'Inference released {name} early')
 
 
 def read_exact(n):
@@ -35,6 +36,22 @@ def read_exact(n):
             return None
         data += part
     return data
+
+
+def wait_for(condition, message):
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline, message
+        time.sleep(.005)
+
+
+def event_count(prefix):
+    return sum(line.startswith(prefix) for line in (root / 'events').read_text().splitlines())
+
+
+def overflow_reported():
+    path = root / 'tts with spaces' / 'queue-status.json'
+    return path.exists() and json.loads(path.read_text())['overflows'] == 1
 
 
 if '--server' in sys.argv:
@@ -52,10 +69,12 @@ if '--server' in sys.argv:
             cache[ident] = (voice, text)
         elif op == 'SYNTH':
             _, ident, tokens, output = shlex.split(line)
-            assert_cell_locked()
-            assert not (root / 'qwen-active').exists(), 'NPU stages overlapped'
+            assert_locked('little.lock')
             voice, text = cache.pop(ident)
             event(f'SYNTH {voice} {text}')
+            if scenario in ('overflow_zh', 'overflow_en', 'overflow_fallback') and text in ('你好，', 'One,'):
+                assert_locked('npu.lock')
+                wait_for(overflow_reported, 'in-flight synthesis did not trigger backlog protection')
             if scenario == 'synth_error' and not (root / 'failed').exists():
                 (root / 'failed').touch()
                 print('ERR mock synthesis failure', flush=True)
@@ -90,9 +109,8 @@ else:
             assert 'You are a translation engine, not an assistant.' in prompt
             assert 'translate the following text into English：你好世界朋友' in prompt
         count += 1
-        assert_cell_locked()
+        assert_locked()
         event(f'QBEGIN {count}')
-        (root / 'qwen-active').touch()
         text = '[zh]你好，世界' if count == 1 else '[en]Hello,world'
         if scenario == 'translation_zh':
             text = '你好，世界'
@@ -104,30 +122,39 @@ else:
             text = 'partial,'
         if scenario == 'mismatch' and count == 1:
             text = '[zh]错误，'
+        if scenario == 'final_suffix' and count == 1:
+            text = '[zh]你好，'
         if scenario != 'disabled':
             assert '--stream-tokens' in sys.argv
-            previous = (root / 'events').read_text().count('PREPARE ')
+            plays = event_count('PLAY')
             remainder = ''
             initial = text
             if scenario in ('overflow_zh', 'overflow_en', 'overflow_fallback') and count == 1:
                 boundary = text.find(',') + 1 if scenario == 'overflow_en' else text.find('，') + 1
                 initial, remainder = text[:boundary], text[boundary:]
             frame('T', initial)
-            deadline = time.monotonic() + 5
-            while not (scenario == 'overflow_audio' and count == 2) and (root / 'events').read_text().count('PREPARE ') == previous:
-                assert time.monotonic() < deadline, 'tokenizer did not overlap Qwen'
-                time.sleep(.005)
             if remainder:
+                wait_for(lambda: event_count('SYNTH ') == 1, 'first chunk did not start while Qwen was active')
                 frame('T', remainder)
-        (root / 'qwen-active').unlink()
+                wait_for(lambda: event_count('NOTICE') == 1, 'overload notice waited for Qwen to finish')
+            elif scenario == 'overflow_audio' and count == 2:
+                wait_for(lambda: event_count('NOTICE') == 1, 'playback backlog did not trigger a notice')
+            elif scenario in ('prepare_error', 'synth_error') and count == 1:
+                wait_for(lambda: (root / 'failed').exists(), 'failure waited for Qwen to finish')
+            else:
+                wait_for(lambda: event_count('PLAY') > plays, 'playback did not overlap Qwen')
         event(f'QDONE {count}')
         if scenario == 'disconnect' and count == 1:
-            sys.exit(0)  # EOF before D: partial preparation must be discarded.
+            sys.exit(0)  # EOF before D: buffered tail must be discarded.
         if scenario == 'error' and count == 1:
             frame('E', 'mock failure')
         else:
             if scenario == 'mismatch' and count == 1:
                 text = '[en]Correct,tail'
+            if scenario == 'reconcile' and count == 1:
+                text = '[zh]你好，朋友'
+            if scenario == 'final_suffix' and count == 1:
+                text += '世界'
             if scenario == 'empty' and count == 1:
                 text = ''
             frame('D', text)

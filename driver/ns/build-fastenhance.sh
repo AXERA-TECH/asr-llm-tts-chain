@@ -2,23 +2,22 @@
 set -euo pipefail
 
 SDK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-AX650_SDK_ROOT="${AX650_SDK_ROOT:-}"
+ONNXRUNTIME_ROOT="${ONNXRUNTIME_ROOT:-${SDK_DIR}/build/deps/onnxruntime}"
 CXX="${CXX:-aarch64-linux-gnu-g++}"
-CROSS_SYSROOT="${CROSS_SYSROOT:-}"
 CROSS_FLAGS=()
-if [[ -n "${CROSS_SYSROOT}" ]]; then
+if [[ -n "${CROSS_SYSROOT:-}" ]]; then
   CROSS_FLAGS+=("--sysroot=${CROSS_SYSROOT}")
 fi
-if [[ -z "${AX650_SDK_ROOT}" ]]; then
-  echo "Set AX650_SDK_ROOT to a board SDK containing include/ and lib/." >&2
+if [[ ! -r "${ONNXRUNTIME_ROOT}/lib/libonnxruntime.so" ]]; then
+  echo "Run python3 scripts/fetch-cpu-frontend.py or set ONNXRUNTIME_ROOT." >&2
   exit 2
 fi
-
+mkdir -p "${SDK_DIR}/build"
 "${CXX}" "${CROSS_FLAGS[@]}" -std=c++17 -O3 -fPIC -shared \
-  -I"${SDK_DIR}/driver/ns/include" -I"${SDK_DIR}/driver/ns/src" \
-  -I"${AX650_SDK_ROOT}/include" \
+  -I"${SDK_DIR}/driver/ns/include" -I"${ONNXRUNTIME_ROOT}/include" \
   "${SDK_DIR}/driver/ns/src/fastenhance_c_api.cpp" \
   "${SDK_DIR}/driver/ns/src/fastenhancer.cpp" \
-  -L"${AX650_SDK_ROOT}/lib" -lax_sys -lax_engine -lax_interpreter -lm \
+  "${ONNXRUNTIME_ROOT}/lib/libonnxruntime.so" \
   -Wl,-soname,libfastenhance.so -o "${SDK_DIR}/build/libfastenhance.so"
+cp -L -- "${ONNXRUNTIME_ROOT}/lib/libonnxruntime.so" "${SDK_DIR}/build/libonnxruntime.so.1"
 echo "Built ${SDK_DIR}/build/libfastenhance.so"

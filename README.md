@@ -1,14 +1,14 @@
 # AX8850 音频链路 SDK
 
 AX Audio SDK 是面向 AX8850 板端的实时会议音频处理链路。它把 ALSA 采集、WebRTC
-AudioProcessing（APM）、降噪前 KWS 监听、NPU 降噪、语音活动检测（TEN-VAD）、SenseVoice 语音识别和
-音频归档、Qwen3-1.7B 文本生成和 Hojo 语音合成组合成一个可部署的工程。板端主程序是原生 C++，启动时只依赖板端动态库和
+AudioProcessing（APM）、CPU KWS 监听、CPU FastEnhance 降噪、CPU TEN-VAD、SenseVoice 语音识别和
+音频归档、Qwen3-1.7B 文本生成和 M5-TTS 流式语音合成组合成一个可部署的工程。板端主程序是原生 C++，启动时只依赖板端动态库和
 模型；Python/Gradio 用于配置页面和随 `run-target.sh` 启动的运行状态页面。
 
-> **KWS 模型说明：**仓库随附的 KWS AXModel 使用 74,736 参数的外部状态流式网络，
+> **KWS 模型说明：**仓库随附的 KWS ONNX 使用 74,736 参数的外部状态流式网络，
 > 当前权重只经过有限训练，用于验证采集、预处理、NPU 转换、流式状态和音频链路集成，
 > 不代表可用于生产的识别精度。实际产品必须使用自己的数据充分训练，并替换匹配的
-> AXModel、MFCC 前端系数和标签文件。
+> ONNX、MFCC 前端系数和标签文件。
 
 ## 1. 总体架构
 
@@ -32,10 +32,14 @@ curl --proto '=https' --tlsv1.2 -sSf \
 export PATH="$HOME/.local/bin:$PATH"
 git xet install
 git clone https://huggingface.co/AXERA-TECH/models-for-asr-chain
+python3 scripts/fetch-cpu-frontend.py
+python3 scripts/fetch-m5-tts.py
+# Hojo NPU1 构建见 driver/tts/hojo/README.md
 ```
 
 克隆完成后确认存在 `models-for-asr-chain/asr/sensevoice/sensevoice.axmodel`、
-`models-for-asr-chain/llm/qwen3-1.7b/` 和 `models-for-asr-chain/tts/hojo/models/`，
+`models-for-asr-chain/llm/qwen3-1.7b/`、`models-for-asr-chain/tts/hojo-npu1/models/`
+和 `models-for-asr-chain/tts/m5-npu1-int8/models/`，
 模型必须是完整文件，不能只有 Xet 指针文件。
 
 ### 2. 解压预编译包
@@ -50,9 +54,10 @@ tar -xzf build_release_*.tar.gz
 cat build/VERSION
 ```
 
-解压后，`build/` 中包含 `audio-pipeline`、`run-alsa-apm`、`libfastenhance.so`、
-`qwen3-worker` 和 `hojo-tts-resident` 五个生产产物，以及记录源码版本和构建日期的
-`VERSION`。模型仍需按第 1 步单独下载，板端运行环境需与预编译产物兼容。
+解压后，`build/` 中包含 `audio-pipeline`、`run-alsa-apm`、`qwen3-worker`、
+`m5-tts-worker`、`hojo-tts-resident`、CPU 前端和 WeTextProcessing 动态库，以及记录构建信息的
+`VERSION`。发布包同时包含 WeTextProcessing 的中英文归一化规则。ASR、Qwen 和 TTS 模型按第 1 步准备。
+如果预编译包缺少 `build/m5-tts-worker` 或 `build/libwetext_processor_c.so`，请按下文交叉编译。
 
 ### 3. 准备板端并部署到 AX8850
 
@@ -100,7 +105,7 @@ cd /opt/ax-audio-sdk
 ./scripts/run-target.sh
 ```
 
-默认配置下，日志出现 `ASR -> Qwen3 -> Hojo TTS chain is ready` 表示链路就绪，
+默认配置下，日志出现 `ASR -> Qwen3 -> M5-TTS chain is ready` 表示链路就绪，
 运行日志和识别结果可在 `http://<板端IP>:7862` 查看。`run-target.sh` 默认启用状态页，
 缺少 `uv` 时会在启动主管线前退出；只运行主管线可用
 `RUNTIME_UI_ENABLED=0 ./scripts/run-target.sh`。
@@ -125,7 +130,7 @@ SDK 应保持同一版本，并确认板端已切换为 `BIG_LITTLE`（2+1）VNP
 
 | 环境 | 组件 | 要求 / 已验证基线 | 依据 |
 | --- | --- | --- | --- |
-| 开发机 | CMake | ≥ 3.16 | `driver/tts/hojo/CMakeLists.txt`、`driver/llm/CMakeLists.txt` |
+| 开发机 | CMake | ≥ 3.16 | `driver/tts/m5/CMakeLists.txt`、`driver/llm/CMakeLists.txt` |
 | 开发机 / 板端页面 | Python | ≥ 3.12；项目 `.python-version` 固定为 3.12，可由 `uv` 管理 | `pyproject.toml`、`.python-version` |
 | 开发机 / 板端页面 | uv | 配置页及默认启用的运行状态页必需；同步依赖用 `uv sync --locked` | `scripts/start-ui.sh`、`scripts/run-target.sh` |
 | 开发机 | AArch64 GCC / g++ | Ubuntu 22.04 板端使用 GCC 11.x 与 Jammy ARM64 sysroot；其他环境按用户态匹配 | 下方工具链说明与板端 GCC 11.4 基线 |
@@ -231,15 +236,20 @@ curl --proto '=https' --tlsv1.2 -sSf \
 export PATH="$HOME/.local/bin:$PATH"
 git xet install
 git clone https://huggingface.co/AXERA-TECH/models-for-asr-chain
+python3 scripts/fetch-cpu-frontend.py
+python3 scripts/fetch-m5-tts.py
+# Hojo NPU1 构建见 driver/tts/hojo/README.md
 
 # 创建 Python 3.12 虚拟环境并按 uv.lock 安装配置页面的依赖。
 uv sync --locked
+# 构建板端 WeTextProcessing 动态库并生成中英文规则。
+./scripts/prepare-wetext.sh --arm64
 ```
 
 模型克隆完成后应存在
 `models-for-asr-chain/asr/sensevoice/sensevoice.axmodel`、
-`models-for-asr-chain/llm/qwen3-1.7b/` 和
-`models-for-asr-chain/tts/hojo/models/`，不能只有 Xet 指针文件。
+`models-for-asr-chain/llm/qwen3-1.7b/`、`models-for-asr-chain/tts/hojo-npu1/models/` 和
+`models-for-asr-chain/tts/m5-npu1-int8/models/`，不能只有 Xet 指针文件。
 
 从板卡厂商提供的、与板端固件匹配的 SDK 包获取 `include/` 和 `lib/`。AX-Pi Pro
 可参考官方 [AX8850N BSP SDK](https://github.com/AXERA-TECH/ax650n_bsp_sdk)；下面的版本
@@ -311,8 +321,8 @@ test -x build/audio-pipeline
 test -x build/run-alsa-apm
 test -f build/libfastenhance.so
 test -x build/qwen3-worker
-test -x build/hojo-tts-resident
-file build/audio-pipeline build/run-alsa-apm build/qwen3-worker build/hojo-tts-resident
+test -x build/m5-tts-worker
+file build/audio-pipeline build/run-alsa-apm build/qwen3-worker build/m5-tts-worker
 ```
 
 完整构建成功后，脚本自动在项目根目录生成
@@ -409,7 +419,7 @@ cd /opt/ax-audio-sdk
 ./scripts/run-target.sh
 ```
 
-浏览器访问 `http://<板端IP>:7862` 可查看 KWS、ASR、Qwen3 和 Hojo TTS 的运行结果。按
+浏览器访问 `http://<板端IP>:7862` 可查看 KWS、ASR、Qwen3 和当前 TTS 的运行结果。按
 `Ctrl+C` 停止链路；`run-target.sh` 会同时停止它启动的状态页面。端口被占用时可参考
 “配置页面”和“板端运行”章节通过环境变量修改。若不需要状态页面，可执行
 `RUNTIME_UI_ENABLED=0 ./scripts/run-target.sh`，此时主管线运行不依赖 `uv`。
@@ -418,9 +428,14 @@ cd /opt/ax-audio-sdk
 
 | 脚本 | 执行位置 | 用途 |
 | --- | --- | --- |
+| `scripts/fetch-cpu-frontend.py` | 开发机 | 准备固定版本的 ARM64 ONNX Runtime。 |
+| `scripts/compile-hojo-npu1.py` | 开发机 | 校准 Hojo 声学子图并编译为 NPU1，组装 13 个模型和部署校验清单。 |
+| `scripts/fetch-m5-tts.py` | 开发机 | 下载并校验上游 NPU1 模型、INT8 权重表和参考音频。 |
+| `scripts/prepare-wetext.sh` | 开发机 | 生成中英文口语化规则，编译板端或本机 C++ 动态库。 |
+| `scripts/compile-m5-npu1.py` | 开发机 | 用 Pulsar2 8.0 复现旧版 M5 NPU1 子图。 |
 | `scripts/build.sh` | 开发机 | 交叉编译生产组件到 `build/`；完整构建后生成含日期和 Git 版本的预编译包，并清理历史发布包。 |
 | `scripts/deploy-ax8850.sh` | 开发机 | 通过 SSH 增量部署生产白名单，校验文件并在板端执行依赖检查。 |
-| `scripts/migrate-config.sh` | 开发机或 AX8850 板端 | 保留已有板端配置，只为旧版本补齐缺失的 KWS 配置段并创建备份。 |
+| `scripts/migrate-config.sh` | 开发机或 AX8850 板端 | 迁移旧版模型路径和 TTS 配置，保留自定义设置并创建备份。 |
 | `scripts/check-target-deps.sh` | AX8850 板端 | 检查生产二进制、动态库、全部模型、`uv`、ALSA、播放工具和 MP3 编码器。 |
 | `scripts/start-ui.sh` | 开发机或 AX8850 板端 | 启动主配置页（默认 `7870`）和 APM 配置页（默认 `7871`）；只修改 YAML，不启动音频链路。 |
 | `scripts/run-target.sh` | AX8850 板端 | 设置运行时动态库路径，启动 C++ 主管线及状态页（默认 `7862`），并统一处理退出信号。 |
@@ -442,8 +457,8 @@ audio-pipeline（C++）
         ├─ 63 tap 低通 + 3:1 抽取：48 kHz → 16 kHz
         ├─ TEN-VAD：16 ms hop，独立低优先级 worker 和缓冲队列
         └─ 话段累积 → WAV 临时文件 → SenseVoice → transcript.txt + MP3
-                                      └─ Cell 内净文本 → 常驻 Qwen3 worker → llm.txt
-                                                               └─ 分段预分词 → Hojo TTS → 逐段播放
+                                      └─ Cell 内净文本 → Qwen3（NPU2）→ llm.txt
+                                                               └─ WeTextProcessing → 分段 → M5-TTS（NPU1）→ 流式 PCM
                                                                       └─ 24→48 kHz → 与监听信号混音 → ALSA
 ```
 
@@ -451,39 +466,35 @@ audio-pipeline（C++）
 | --- | --- | --- |
 | 设备/前端 | `driver/alsa_briage/run-alsa-apm` | 打开 ALSA、按 10 ms 调度、运行 WebRTC APM；`--stdout` 时向标准输出提供处理后的采集流。 |
 | 管线编排 | `framework/audio_pipeline.cpp` | 连接子进程、调度 FastEnhance/VAD/ASR、管理话段和退出冲刷。 |
-| 降噪 | `driver/ns` + `libfastenhance.so` | AX8850 NPU1（LITTLE 单核）上的 48 kHz 实时增强。 |
-| KWS | `driver/kws` + `models-for-asr-chain/kws` | 降噪前的 75k 外部状态流式监听；在独立低优先级线程使用 NPU1 小核，有界队列拥塞时丢弃 KWS 旧帧并重置状态，主管线从不等待。 |
-| VAD | `driver/vad/lib/libten_vad.so` | 在 NPU1 分区进行语音/静音判断。 |
+| 降噪 | `driver/ns` + `libfastenhance.so` | ONNX Runtime CPU，48 kHz STFT/ISTFT 与流式 GRU 状态。 |
+| KWS | `driver/kws` + `models-for-asr-chain/kws` | 降噪前的 75k 外部状态流式监听；在独立低优先级线程使用 ONNX Runtime CPU，有界队列拥塞时丢弃 KWS 旧帧并重置状态，主管线从不等待。 |
+| VAD | `build/libten-vad-cpu.so` | TEN-VAD 原有特征和状态通过 ONNX Runtime CPU 推理。 |
 | ASR | `driver/asr/sensevoice` + `libax_asr_api.so` | 管线通过共享库直接调用 SenseVoice，绑定 NPU2（BIG 双核）。 |
-| LLM | `driver/llm` + `models-for-asr-chain/llm/qwen3-1.7b` | 可选的 Qwen3-1.7B AX8850/NPU2 worker。在当前 Cell 内处理 ASR 净文本，token 输出同时触发 Hojo CPU 预分词；worker 空闲时不卸载模型。 |
-| TTS | `driver/tts/hojo` + `models-for-asr-chain/tts/hojo` | 可选的 Hojo-TTS-Light-40M AX8850/NPU2。达到最少字/词数后在标点处分段，提前缓存 tokenizer/embedding 结果，Qwen 结束后逐段推理并立即送入 ALSA 播放队列。支持积压保护和慢说提示。 |
-| 说话人 | `driver/campplus` + `models-for-asr-chain/campplus/campplus.axmodel` | 可选的 AX8850 NPU1 CAMPPlus 流式 embedding；每 0.75 s 采样一次，话段结束后聚类并持久化 SpeakerTable。VAD 拼接点用于净化跨拼接点的 embedding 窗口，并校正二次语音分割边界。 |
+| LLM | `driver/llm` + `models-for-asr-chain/llm/qwen3-1.7b` | 可选的 Qwen3-1.7B AX8850/NPU2 常驻 worker。 |
+| TTS | `driver/tts/m5` + `models-for-asr-chain/tts/m5-npu1-int8` | 默认使用 M5-TTS，在 LITTLE/NPU1 合成并逐块送入 ALSA 队列。配置支持切换到 Hojo。 |
+| 说话人 | `driver/campplus` + `models-for-asr-chain/campplus/campplus.axmodel` | 默认关闭的 AX8850 NPU1 CAMPPlus 流式 embedding；每 0.75 s 采样一次，话段结束后聚类并持久化 SpeakerTable。VAD 拼接点用于净化跨拼接点的 embedding 窗口，并校正二次语音分割边界。 |
 | 配置 | `framework/configui`、`config/sdk-config.yaml` | 一个 YAML 配置源；页面保存采用临时文件和原子替换。`audio-pipeline` 解析全量配置，`run-alsa-apm` 只解析 `audio`、`buffers`、`apm` 和必要的 `runtime` 字段。 |
 
-AX Engine 以 `BIG_LITTLE`（2+1）模式初始化。KWS、FastEnhance 和 TEN-VAD 使用 affinity
-`0x2`，SenseVoice 使用 affinity `0x1`。配置中的 `npu_core: 0/1` 是管线插槽校验
-值，不是 AX Engine affinity mask；随包 SenseVoice 模型必须是按 NPU2 编译的版本。
-Qwen3 和 Hojo 同样使用 BIG/NPU2 分区。主管线按输入 FIFO 逐个执行原子 Cell：
-`ASR → Qwen3 → Hojo 全部分段送入播放队列`。`llm.npu_lock_file` 的跨进程锁覆盖
-整个 Cell，后续切片不能抢占当前切片的 TTS；开启说话人切分时，每个子切片各为一个 Cell。
-播放线程独立消费音频，不需要等扬声器播放完才开始下一 Cell。模型加载不持有该锁。
-Hojo runner 源码位于 `framework/hojo/hojo_tts_cpp.cpp`，由 `build/hojo-tts-resident`
-作为独立常驻进程运行，启动时一次性加载模型、tokenizer 和 embedding。
-Qwen 输出阶段，CPU 准备线程按标点切段并预分词；Qwen 完成后，Hojo 使用缓存的输入
-逐段推理，每段 WAV 立即转换成 48 kHz 送入播放队列。当前模型接口不支持增量 PCM
-解码，因此使用分段流式播放；详见 [Hojo 协议与回归测试](framework/hojo/README.md)。
-Hojo 对 ax-llm 的版本和补丁有强制要求，必须使用
-`driver/tts/hojo/third_party/ax-llm` 中固定的 `dfc4ff38` 基线及配套补丁，不能直接复用
-Qwen3 的 ax-llm；具体约束和恢复方法见“Hojo 专用 ax-llm（强制版本）”。
-当配置已启用 Qwen3 或 Hojo、但对应常驻进程无法启动时，主管线会直接报错退出，避免
-在“已启用”配置下静默跳过 LLM 或语音合成。三个阶段都就绪后日志会输出
-`[pipeline] ASR -> Qwen3 -> Hojo TTS chain is ready`。
+AX Engine 以 `BIG_LITTLE`（2+1）模式运行。SenseVoice 与 Qwen3 在 BIG/NPU2
+（affinity `0x1`）按输入顺序完成识别和生成。当前 TTS 和可选的 CAMPPlus 在
+LITTLE/NPU1（affinity `0x2`）使用独立的锁。CPU 前端不占用 VNPU。
+
+M5 播报线程在启动时加载 WeTextProcessing C++ 动态库与中英文规则。Qwen 文本流中的数字、百分数、
+金额、日期和网址在表达式边界明确后完成口语化，再进入分段器。比如 `12.5%` 在中文回复里读成
+「百分之十二点五」，`example.com` 读成「example 点 com」。完成分段后立即提交 NPU1 合成，PCM 逐块进入
+播放队列。界面和 `llm.txt` 保留 Qwen 原文。切换到 Hojo 时，每段 WAV 生成后即入播放队列。
+
+本机可运行 `./scripts/prepare-wetext.sh --host` 安装 C++ 动态库，然后运行
+`./framework/m5/tests/run_stream_test.sh --wetext` 验证跨 token 口语化以及 Qwen 结束前的 M5 提交。
+板端启动直接使用编译后的动态库与规则文件。
+Hojo 超出 `hojo_tts.backlog_threshold` 时清空积压子帧并播放对应音色的慢说提示。常驻 Hojo 在终端记录每段
+合成耗时、音频时长和 RTF。编译方式见 [Hojo 运行器](driver/tts/hojo/README.md)。
+M5 的流式实现见 [M5-TTS 运行器](driver/tts/m5/README.md)。
 
 ### KWS 模型与替换要求
 
 KWS 从 WebRTC APM 输出、FastEnhance 降噪输入之前旁路取音，在独立低优先级线程中把
-48 kHz PCM 转成 16 kHz、每 10 ms 生成一帧 MFCC，并在 NPU1 LITTLE 小核（affinity
-`0x2`）执行外部状态流式推理。主管线使用有界队列；KWS 来不及处理时丢弃旧帧并重置
+48 kHz PCM 转成 16 kHz、每 10 ms 生成一帧 MFCC，并通过 ONNX Runtime CPU 执行外部状态流式推理。主管线使用有界队列；KWS 来不及处理时丢弃旧帧并重置
 流式状态，不让监听任务反向阻塞降噪、VAD 或 ASR。
 
 随包网络共有 **74,736 个可训练参数（约 75k）**，输出 8 类，类别 0/1 固定为
@@ -493,7 +504,7 @@ KWS 从 WebRTC APM 输出、FastEnhance 降噪输入之前旁路取音，在独�
 
 替换模型时必须同步更新以下三个文件，不能只替换 `.axmodel`：
 
-- `kws.model_path`：AX8850 `BIG_LITTLE (2+1)` 模式下为 NPU1 小核编译的外部状态 AXModel。
+- `kws.model_path`：匹配 MFCC 配置和六个外部状态的 float32 ONNX。
 - `kws.frontend_path`：与训练时完全一致的窗函数、Mel、DCT 和归一化系数 `frontend.bin`。
 - `kws.labels_path`：逐行标签文件；前两行必须是 `_silence_`、`_unknown_`，其余顺序必须
   与模型输出维度一致。
@@ -505,7 +516,7 @@ KWS 从 WebRTC APM 输出、FastEnhance 降噪输入之前旁路取音，在独�
 
 `run-alsa-apm --stdout` 与后续管线之间的接口是稳定的单声道 48 kHz、16-bit little
 endian 原始 PCM。启用 `fastenhance.monitor_enabled` 后，增强后的 PCM 由独立线程回写
-APM 的 reverse stream。Hojo 的 24 kHz 单声道输出会转成 48 kHz；开启监听时与增强信号
+APM 的 reverse stream。TTS 的 24 kHz 单声道输出会转成 48 kHz；开启监听时与增强信号
 饱和相加，否则单独播放。最终信号既作为 AEC 播放参考，也送到
 `audio.playback.device`；播放线程异常不会改变 VAD/ASR 主数据流。
 
@@ -523,25 +534,26 @@ APM 的 reverse stream。Hojo 的 24 kHz 单声道输出会转成 48 kHz；开�
 |--- driver/
 |    |--- alsa_briage/                 # ALSA + WebRTC APM 前端
 |    |--- apm/                         # 随 SDK 提供的 WebRTC APM 头文件/库
-|    |--- ns/                          # FastEnhance C API、源码和 NPU1 构建脚本
-|    |--- vad/                         # TEN-VAD 头文件和动态库
+|    |--- ns/                          # FastEnhance CPU C API 与 DSP
+|    |--- vad/                         # TEN-VAD CPU 源码与 C API
 |    |--- asr/
 |    |    |--- sensevoice/             # AX8850 ASR 适配库和头文件
 |    |--- llm/                          # Qwen3 runner、常驻 worker 与 AX-LLM 源码
-|    |--- tts/hojo/                     # Hojo tokenizer/板端适配器源码
-|    |    |--- third_party/ax-llm/       # Hojo 专用固定版本 ax-llm
-|    |    |--- third_party/patches/      # Hojo 必需的 ax-llm 补丁
+|    |--- tts/m5/                       # M5-TTS NPU1 常驻程序与上游资源清单
+|    |--- tts/hojo/                     # Hojo NPU1 运行器与构建依赖
 |--- models-for-asr-chain/
 |    |--- ns/
-|    |    |--- fastenhance/             # FastEnhance AXModel
+|    |    |--- fastenhance/             # 旧版 FastEnhance AXModel
 |    |--- vad/
-|    |    |--- ten-vad/                # TEN-VAD AXModel
+|    |    |--- ten-vad/                # 旧版 TEN-VAD AXModel
 |    |--- asr/
 |    |    |--- sensevoice/             # SenseVoice AXModel、词表和 tokenizer 资源
 |    |--- llm/
 |    |    |--- qwen3-1.7b/              # Qwen3-1.7B NPU2 分层 AXModel
 |    |--- tts/
-|    |    |--- hojo/                     # Hojo NPU2 runner、模型和音色资源
+|    |    |--- hojo-npu1/                # Pulsar2 生成的 Hojo NPU1 模型
+|    |    |--- m5/                       # 上游 M5 模型和参考音频
+|    |    |--- m5-npu1-int8/             # 上游 NPU1 模型、INT8 主机权重和参考音频
 |--- build/                            # 构建产物（不保证已预生成）
 |--- scripts/                          # 构建后检查、部署、启动和清理脚本
 ```
@@ -600,16 +612,16 @@ amixer -c '<播放声卡名>' sset 'DAC VOLUME' 150
   BSP 推荐的 GCC 9.2 需按配套固件与用户态另行核对）。
 - 目标板 sysroot 中的 ALSA 头文件和 ARM64 `libasound.so`，用于生成
   `run-alsa-apm`；不能链接开发机的 x86_64 ALSA 库。
-- AX8850 Board SDK（包含 `include/`、`lib/`），用于生成 FastEnhance、Qwen3 和
-  Hojo 运行组件。
+- AX8850 Board SDK（包含 `include/`、`lib/`），用于构建 Qwen3、TTS 和 CAMPPlus 运行器。
+- ARM64 ONNX Runtime，用于 KWS、FastEnhance 和 TEN-VAD。
 
 APM 预编译库已位于 `driver/apm`。没有 ALSA sysroot 时，构建脚本会跳过
 `run-alsa-apm`；没有有效 `AX650_SDK_ROOT` 时会跳过 AX8850 运行组件。两种情况都只是
 部分构建，不能视为完整实时链路编译成功。
 
-### Hojo 专用 ax-llm（强制版本）
+### Hojo 专用 ax-llm
 
-Hojo 常驻版必须使用下面这套源码与补丁：
+Hojo 运行器使用下面这套源码与补丁，可随 `scripts/build.sh` 构建。
 
 | 项目 | 固定值 |
 | --- | --- |
@@ -679,12 +691,12 @@ CXX=aarch64-none-linux-gnu-g++ \
 - `build/run-alsa-apm`
 - `build/libfastenhance.so`
 - `build/qwen3-worker`
-- `build/hojo-tts-resident`
+- `build/m5-tts-worker`
 
 FastEnhance 也可以单独重建：
 
 ```bash
-AX650_SDK_ROOT=/path/to/ax650-board-sdk \
+ONNXRUNTIME_ROOT=build/deps/onnxruntime \
 CROSS_SYSROOT=/path/to/aarch64-sysroot \
 CXX=aarch64-linux-gnu-g++ ./driver/ns/build-fastenhance.sh
 ```
@@ -728,21 +740,24 @@ build/audio-pipeline
 build/run-alsa-apm
 build/libfastenhance.so
 build/qwen3-worker
-build/hojo-tts-resident
+build/m5-tts-worker
 driver/apm/lib/libwebrtc-audio-processing-2.so.1
-driver/vad/lib/libten_vad.so
+build/libten-vad-cpu.so
+build/libonnxruntime.so.1
 driver/asr/sensevoice/lib/libax_asr_api.so
-models-for-asr-chain/ns/fastenhance/fastenhance_48k.axmodel
-models-for-asr-chain/vad/ten-vad/ten-vad.axmodel
-models-for-asr-chain/kws/artifacts/ax650/{kws_75k_npu1.axmodel,frontend.bin,labels.txt}
+driver/cpu/models/fastenhance_48k.onnx
+driver/cpu/models/ten-vad.onnx
+driver/cpu/models/kws_75k_streaming.onnx
+models-for-asr-chain/kws/artifacts/ax650/{frontend.bin,labels.txt}
 models-for-asr-chain/campplus/campplus.axmodel
 models-for-asr-chain/asr/sensevoice/{sensevoice.axmodel,tokens.txt,am.mvn,
   chn_jpn_yue_eng_ko_spectok.bpe.model}
 models-for-asr-chain/llm/qwen3-1.7b/{config.json,post_config.json,qwen3_tokenizer.txt,
   model.embed_tokens.weight.bfloat16.bin,qwen3_post.axmodel,
   qwen3_p128_l0_together.axmodel ... qwen3_p128_l27_together.axmodel}
-models-for-asr-chain/tts/hojo/models/{tokenizer.json,tokenizer_config.json,speaker_embeds.bin,
-  speaker_vecs.bin,id2code.bin,fine_local.axmodel,decoder_sq.axmodel,lm_s8/...}
+driver/tts/m5/npu1-model-manifest.txt
+models-for-asr-chain/tts/m5-npu1-int8/{samples/aslp_default_voice.wav,LICENSE,NOTICE}
+models-for-asr-chain/tts/m5-npu1-int8/models/{*.axmodel,assets/*}
 ```
 
 板端首次运行前执行：
@@ -774,8 +789,7 @@ cd /opt/ax-audio-sdk
 `run-target.sh` 会设置 `LD_LIBRARY_PATH`，同时启动 `build/audio-pipeline` 和 Gradio
 运行状态页面。状态页面默认监听 `0.0.0.0:7862`，读取同一份配置中的输出路径，显示
 消抖后的 KWS 关键词（不显示 silence/unknown）、
-全部 SenseVoice 识别历史、全部 Qwen3 响应历史，以及 Hojo 最新合成 WAV 的播放器。
-TTS 队列状态显示待合成、待播放子帧数，以及积压阈值和慢说提示触发次数。
+全部 SenseVoice 识别历史、全部 Qwen3 响应历史，以及当前 TTS 最新合成 WAV 的播放器。
 局域网访问地址为 `http://<板端IP>:7862`。也可指定配置：
 
 ```bash
@@ -790,9 +804,10 @@ RUNTIME_UI_ENABLED=0 ./scripts/run-target.sh
 ```
 
 主管线退出时，`run-target.sh` 会同步停止它启动的状态页面，不会留下后台 Gradio
-进程。Hojo 每次成功合成后会原子更新 `hojo_tts.output_dir/latest-*.wav`，并删除
-上一个状态页专用 WAV；因此即使
-`keep_wav` 为 `false`，状态页面仍可播放最近一次合成结果。
+进程。Hojo 播放器显示最近完成的 `latest-*.wav`，队列状态显示待合成和待播放段数。
+M5-TTS 每轮完成后会更新输出目录中的 `latest.wav`。页面显示
+从 Qwen3 本轮开始到首个合成请求、首块 PCM 和文本完成的时间，以及请求是否在文本完成前提交。
+`keep_wav: false` 时仍保留这一个文件供运行页面试听。
 
 或直接运行主程序（适合调试路径和动态库问题）：
 
@@ -844,13 +859,14 @@ runtime:
 | `buffers` | `period_ms`、`alsa_buffer_ms`、`application_buffer_ms` | ALSA 周期、设备缓冲和应用队列。板端出现丢帧时优先增大应用缓冲。 |
 | `apm` | `aec`、`ns`、`agc1`、`agc2`、`gain_adjustment` | WebRTC 前端处理。AEC 需要正确的播放参考和设备时延。 |
 | `fastenhance` | `enabled`、`model_path`、`library`、`monitor_enabled` | `library` 必须指向 `libfastenhance.so`；监听/扬声器回放由 `monitor_enabled` 控制。 |
-| `vad` | `library`、`model_path`、`hop_ms`、`threshold`、`min_speech_ms` | 控制语音判定和话段切分；`npu_core` 固定为 `0`。 |
+| `vad` | `library`、`model_path`、`hop_ms`、`threshold`、`min_speech_ms` | TEN-VAD 在 CPU 上运行，控制语音判定和话段切分。 |
 | `campplus` | `enabled`、`logging_enabled`、`model_path`、`min_cluster_size`、`merge_cosine`、`speaker_match_threshold` | 启用后按 1.5 s 窗口/0.75 s 步长提取 embedding，话段结束后统一使用 `merge_cosine` 进行凝聚式聚类，再与 `speaker_table_path` 中的长期说话人中心匹配。每个 WAV 同时生成 `<WAV文件名>.joins.txt`，记录 VAD 去除静音后各段语音的拼接点（16 kHz 样本索引和毫秒位置）。一个 embedding 窗口覆盖一个拼接点时，拼接点位于前半窗则清零其前部、位于后半窗则清零其后部；覆盖至少两个拼接点时，清零首个拼接点之前和最后一个拼接点之后的数据。聚类后的 speaker 变化边界吸附到最近的拼接点。`logging_enabled` 将聚类详情追加到 `/tmp/ax-audio-sdk/campplus.log`，不在终端打印。 |
 | `asr` | `library`、`runner`、`model_path`、`language` | SenseVoice 资源目录应指向 `models-for-asr-chain/asr`（适配器会追加 `sensevoice/`）；`npu_core` 固定为 `1`。`language` 支持 `auto`（自动识别）、`zh`（中文）、`en`（英文）、`yue`（粤语）、`ja`（日语）和 `ko`（韩语）。 |
-| `llm` | `enabled`、`model_path`、`system_prompt`、翻译模式、采样/惩罚参数 | `enabled` 是 ASR→LLM 总开关；支持中英互译、动态加载和内存保护、`max_tokens`、temperature/top-p/top-k、重复/频率/存在惩罚、思考模式、上下文重置和流式 token 回调。`queue_capacity` 控制待处理输入切片的 Cell FIFO，`0` 表示无界。 |
-| `hojo_tts` | `enabled`、中英文音色、`max_new_tokens`、`keep_wav`、`playback_gain` | `enabled` 是 LLM→TTS 总开关且要求同时启用 LLM。英文音色只能选择 `0–12`，中文音色只能选择 `13–14`；`queue_capacity` 控制 CPU 分段准备队列（`0` 为无界），`keep_wav` 控制是否保留合成文件到 `output_dir`。 |
+| `llm` | `enabled`、`model_path`、`system_prompt`、`stream_tokens`、`npu_lock_file` | Qwen3 与 SenseVoice 使用 NPU2。`stream_tokens` 控制终端逐 token 日志，启用 TTS 时流式文本始终可用。`queue_capacity` 控制待处理输入切片的 Cell FIFO，`0` 表示无界。 |
+| `m5_tts` | `enabled`、`runner`、`model_path`、`npu_lock_file`、`prompt_wav`、`prompt_text`、`max_frames`、`keep_wav`、`output_dir`、`playback_gain`、`text_normalization`、`normalizer_library`、`normalizer_model_dir` | 流式播报需要启用 Qwen3。默认开启 WeTextProcessing 口语化。NPU1 锁由 M5 与可选的 CAMPPlus 共用，须与 NPU2 锁不同。参考 WAV 最长 4.8 秒，转写须与参考音频匹配。 |
+| `hojo_tts` | `enabled`、`model_path`、`npu_lock_file`、`english_voice`、`chinese_voice`、`keep_wav` | Hojo NPU1 按段输出 WAV。 |
 | `output` | `temp_dir`、`text_file`、`mp3_dir`、`mp3_encoder` | WAV 是识别和编码的临时输入；成功编码后删除。没有可用 MP3 编码器时会保留转录并跳过 MP3。 |
-| `runtime` | `input`、`input_wav`、`file_input_mode`、`apm_binary`、`playback_enabled` | `input` 可选 `alsa`/`file`；文件模式可选 `realtime`/`batch`。一般保持 `apm_binary: build/run-alsa-apm`；`playback_enabled` 关闭普通监听，但启用增强监听时会被前端自动打开。 |
+| `runtime` | `input`、`input_wav`、`file_input_mode`、`apm_binary`、`playback_enabled` | `input` 可选 `alsa`/`file`，文件模式可选 `realtime`/`batch`。`playback_enabled` 控制 ALSA 扬声器输出。关闭后 M5 仍可合成并更新最新 WAV。 |
 
 需要让 SenseVoice 自动判断输入语音的语言时，在 Gradio 的“默认语言”中填写 `auto`，或者直接修改配置：
 
@@ -875,18 +891,10 @@ ASR 进入 LLM 前先移除元数据，再按 Unicode 统计非空白字符。�
 `llm.max_asr_punctuation_ratio`（默认 0.5），才提交给 LLM。全角标点、引号、破折号、
 省略号、符号和 emoji 都计入标点/符号；原始 ASR 历史仍保留，丢弃原因记录在运行日志中。
 
-TTS 切片默认最少 20 字或 10 个英文单词，在达到阈值后的标点处切分，回复末尾不足阈值的
-内容整段送出。积压子帧严格超过 `hojo_tts.backlog_threshold`（默认 8，0 关闭）时，
-清空准备和待播放音频队列，丢弃本次回复余下内容，按语言和音色插入慢说提示。
-预制全部音色提示音可在板端执行 `.venv/bin/python scripts/generate-tts-notices.py`，
-详见 [分段、积压保护与提示音](framework/hojo/README.md)。
-
-增量部署的配置迁移会补齐上述新字段，并升级旧版出厂助手提示词，保留其他板端设置；
-首次迁移的旧配置保存为 `config/sdk-config.yaml.pre-runtime-fixes.bak`。
-
-话段策略：短于 `vad.min_speech_ms` 的语音毛刺会丢弃；累计达到
-`vad.min_segment_seconds` 后，尾部静音达到 `vad.trailing_silence_seconds` 即提交；达到
-`vad.max_segment_seconds` 会强制切分。配置校验要求最大时长大于最小时长加尾部静音时长。
+默认启用 M5-TTS。切换到 Hojo 时，将 `m5_tts.enabled` 设为 `false`、
+`hojo_tts.enabled` 设为 `true`，然后重启主管线。Hojo 按 Qwen 翻译结果的语言选用预置音色。
+如果沿用旧配置，启动前运行 `./scripts/migrate-config.sh`。部署脚本也会执行迁移。
+迁移会将启用的 CuteTTS 切换到 M5-TTS，并保留显式启用的 Hojo 配置。
 
 ## 8. 配置页面（可选）
 
@@ -935,7 +943,7 @@ uv run python framework/configui/apm-config-ui.py \
 主页面的 WebRTC APM 跳转链接会沿用当前浏览器地址中的协议和主机名，
 并把端口替换为 `--apm-port`；本机和局域网 IP 访问无需分别配置。
 主配置页内的“Qwen3 LLM”标签页包含模型加载、内存保护、生成采样、上下文和 Cell FIFO
-全部选项；“Hojo TTS”页提供总开关、合法音色下拉选择、生成/准备队列/播放参数和 WAV
+全部选项。“Hojo TTS”页提供总开关、音色和 WAV 保留选项。“M5-TTS”页提供总开关、参考音频、生成帧数、播放增益和 WAV
 保留选项。系统提示词支持多行输入，保存时会使用 C++ 配置解析器可读取的转义标量。
 
 只更新板端配置而不重新部署全部文件时：
@@ -951,10 +959,18 @@ scp config/sdk-config.yaml root@192.168.1.20:/opt/ax-audio-sdk/config/sdk-config
 - 话段 WAV 临时写入 `output.temp_dir`；MP3 写入 `output.mp3_dir`，文件名包含起止时间。
 - 启用 LLM 后，提示和完整响应追加到 `llm.output_file`；启用
   `llm.stream_tokens` 时，每个 token 还会通过 `[llm:stream]` 回调即时写到运行日志。
-- 启用 Hojo 后，Qwen token 输出期间进行分段预分词，即使关闭 `llm.stream_tokens` 也生效。
-  Qwen 完成后逐段合成并立即播放；`keep_wav: true` 时各分段保存在 `hojo_tts.output_dir`，
-  否则载入播放队列后删除。运行页面的 `latest-*.wav` 是最新成功的分段。
-- 退出时输出 FastEnhance/TEN-VAD 的调用次数、平均/最大耗时和近似 NPU 占用率；正常
+- Hojo 每段 WAV 生成后立即入播放队列，并记录合成时间、音频时长和 `RTF`。
+- 启用 M5-TTS 后，PCM 分块以 24 kHz 单声道输出，主管线转换为 48 kHz 后立即播放。
+  成功完成后原子更新 `m5_tts.output_dir/latest.wav`，开启 `keep_wav` 时另保留历史文件。
+- 检测到 TTS 起音的回复各输出一条 `[latency]` 日志，`segment` 对应 VAD 话段，`reply` 对应
+  Qwen 回复。依次记录 VAD 提交到 ASR 开始、ASR 执行、ASR 结束到 Qwen 提交、Qwen 首 token
+  和到 TTS 提交的耗时，以及 TTS 首 PCM、混音、ALSA 写入和预计播放时间。全程耗时为
+  `vad_to_alsa_play_ms`。起音以增益后的 TTS 样本达到 −45 dBFS 峰值为准，并用 ALSA 的
+  `snd_pcm_delay` 估算该样本到达播放位置的时刻。`qwen_to_tts_ms` 是 Qwen 首 token 和
+  首 token 到 TTS 两段耗时的合计。
+- 主管线按播放采样率定时送出 PCM，主程序驱动的 ALSA 监控播放软件队列各限制在 40 ms 左右。
+  `monitor_to_alsa_write_ms` 可用于排查这段路径上的积压。
+- 退出时输出 FastEnhance/TEN-VAD 的调用次数、平均/最大耗时和相对实时输入时长的 CPU 计算占用；正常
   运行期间不打印 TEN-VAD 的逐 hop 概率，仅在处理失败时输出错误。
 - KWS 命中在终端以 `[kws] <关键词> confidence=<概率>` 输出，同时追加到
   `kws.output_file` 供运行状态 Gradio 页面读取。只有通过概率阈值、连续稳定帧和
@@ -988,8 +1004,7 @@ DRY_RUN=1 ./scripts/clean-history.sh
   需要评估时建议 `kws.threshold: 0.95`、`kws.stable_frames: 5`，这些设置不能替代充分训练。
 - `output.max_mp3_storage_mb` 已纳入配置解析，但当前结果 worker 不会自动按容量淘汰旧 MP3；
   可通过 `scripts/clean-history.sh` 手动清理输出目录。
-- SenseVoice、Qwen3 与 Hojo 共用 NPU2，按 Cell 串行推理。CPU 预分词可以与 Qwen 并行，
-  TTS 的 NPU 推理仍要等当前 Qwen 完成；分段播放可能存在段间停顿。长回复会增加下一
-  Cell 的等待时间，配置有限队列容量时满队列会产生背压。
+- M5-TTS 按可播分段提交，每段内持续生成 PCM。已播报的文本无法随最终回复的修订回滚。
+  如果最终回复修订了已提交分段，主管线记录原因并停止补播该轮的剩余文本。
 - `driver/asr/sensevoice` 中的 `libax_asr_api.so` 与 AX8850 运行时 ABI 绑定，只能在匹配的
   AArch64 板端环境使用。

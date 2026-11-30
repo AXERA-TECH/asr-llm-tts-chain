@@ -10,9 +10,9 @@
 class HojoTextChunks {
  public:
   explicit HojoTextChunks(int chinese_minimum = 20, int english_minimum = 10,
-                          std::string language = "")
+                          std::string language = "", int maximum_characters = 0)
       : chinese_minimum_(chinese_minimum), english_minimum_(english_minimum),
-        language_(std::move(language)) {}
+        language_(std::move(language)), maximum_characters_(maximum_characters) {}
 
   std::vector<std::string> Feed(const std::string& delta, bool final = false) {
     input_ += delta;
@@ -36,11 +36,12 @@ class HojoTextChunks {
         if (final) input_.clear();
         break;
       }
-      // Delay a trailing period until the next byte distinguishes a decimal.
-      if (!thinking_ && c == '.' && input_.size() == 1 && !final) break;
+      const bool previous_digit = !chunk_.empty() &&
+          std::isdigit(static_cast<unsigned char>(chunk_.back()));
+      // Only a period after a digit needs look-ahead to protect decimals.
+      if (!thinking_ && c == '.' && previous_digit && input_.size() == 1 && !final) break;
       const std::string character = input_.substr(0, width);
-      const bool decimal = c == '.' && !chunk_.empty() &&
-          std::isdigit(static_cast<unsigned char>(chunk_.back())) &&
+      const bool decimal = c == '.' && previous_digit &&
           input_.size() > 1 && std::isdigit(static_cast<unsigned char>(input_[1]));
       input_.erase(0, width);
       if (thinking_) continue;
@@ -64,10 +65,16 @@ class HojoTextChunks {
           character == "、" || character == "…";
       const bool use_chinese = language_ == "[zh]" ||
           (language_.empty() && chinese_);
-      // Reach the minimum first, then wait for punctuation. Never force a
-      // split in the middle of a sentence, even for long unpunctuated text.
-      if (punctuation && (use_chinese ? characters_ >= chinese_minimum_ :
-                                      words_ >= english_minimum_))
+      const bool long_enough = use_chinese ? characters_ >= chinese_minimum_ :
+                                           words_ >= english_minimum_;
+      const bool strong_boundary = character == "。" || character == "！" ||
+          character == "？" || character == "!" || character == "?" ||
+          (!decimal && character == ".");
+      const bool length_boundary = maximum_characters_ > 0 &&
+          characters_ >= maximum_characters_ && !decimal &&
+          (text_utils::IsChinese(cp) || text_utils::IsSpace(cp));
+      if ((punctuation && long_enough) || length_boundary ||
+          (maximum_characters_ > 0 && strong_boundary))
         Emit(&result);
     }
     if (final) Emit(&result);
@@ -91,6 +98,7 @@ class HojoTextChunks {
   int characters_ = 0, words_ = 0;
   int chinese_minimum_, english_minimum_;
   std::string language_;
+  int maximum_characters_;
   bool in_word_ = false, chinese_ = false;
   bool thinking_ = false;
 };

@@ -57,6 +57,33 @@ CAMPPLUS_EXTRA=()
 CAMPPLUS_LIBS=()
 KWS_EXTRA=()
 KWS_SOURCES=()
+KWS_LIBS=()
+ORT_NOTICES=()
+ONNXRUNTIME_ROOT="${ONNXRUNTIME_ROOT:-${BUILD_DIR}/deps/onnxruntime}"
+if [[ -r "${ONNXRUNTIME_ROOT}/include/onnxruntime_cxx_api.h" &&
+      -r "${ONNXRUNTIME_ROOT}/lib/libonnxruntime.so" ]]; then
+    KWS_EXTRA+=("-DKWS_AVAILABLE=1" "-I${SDK_DIR}/driver/kws/include" "-I${ONNXRUNTIME_ROOT}/include")
+    KWS_SOURCES+=("${SDK_DIR}/driver/kws/src/kws_runtime.cpp")
+    KWS_LIBS+=("${ONNXRUNTIME_ROOT}/lib/libonnxruntime.so")
+    cmake -S "${SDK_DIR}/driver/cpu" -B "${BUILD_DIR}/cpu-frontend-cmake" \
+        -DCMAKE_SYSTEM_NAME=Linux \
+        -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+        -DCMAKE_C_COMPILER="${CC_PATH}" -DCMAKE_CXX_COMPILER="${CXX_PATH}" \
+        "${CMAKE_SYSROOT_ARGS[@]}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="${BUILD_DIR}" \
+        -DONNXRUNTIME_ROOT="${ONNXRUNTIME_ROOT}"
+    cmake --build "${BUILD_DIR}/cpu-frontend-cmake" --target fastenhance ten-vad-cpu -j2
+    cp -L -- "${ONNXRUNTIME_ROOT}/lib/libonnxruntime.so" "${BUILD_DIR}/libonnxruntime.so.1"
+    if [[ -r "${ONNXRUNTIME_ROOT}/ThirdPartyNotices.txt" ]]; then
+        cp -- "${ONNXRUNTIME_ROOT}/ThirdPartyNotices.txt" "${BUILD_DIR}/onnxruntime-ThirdPartyNotices.txt"
+        ORT_NOTICES+=(build/onnxruntime-ThirdPartyNotices.txt)
+    fi
+else
+    echo "ONNXRUNTIME_ROOT is unavailable; skipped CPU frontend assets." >&2
+    echo "Run python3 scripts/fetch-cpu-frontend.py or provide an ARM64 ONNX Runtime SDK." >&2
+    RELEASE_COMPLETE=0
+fi
 if [[ -d "${AX650_SDK_ROOT}/include" && -d "${AX650_SDK_ROOT}/lib" ]]; then
     # Build the small static fbank dependency once in the normal build tree.
     # The two archives are vendored under driver/campplus/third_party, so a
@@ -75,8 +102,6 @@ if [[ -d "${AX650_SDK_ROOT}/include" && -d "${AX650_SDK_ROOT}/lib" ]]; then
     cmake --build "${BUILD_DIR}/campplus-knf" --target kaldi-native-fbank-core -j2
     CAMPPLUS_EXTRA+=("-DCAMPPLUS_AVAILABLE=1" "-I${CAMPPLUS_SRC}/include" "-I${KNF_ROOT}/kaldi-native-fbank-1.22.3" "-I${AX650_SDK_ROOT}/include")
     CAMPPLUS_LIBS+=("${BUILD_DIR}/campplus-knf/lib/libkaldi-native-fbank-core.a" "${BUILD_DIR}/campplus-knf/lib/libkissfft-float.a" "-L${AX650_SDK_ROOT}/lib" "-lax_sys" "-lax_engine" "-lax_interpreter")
-    KWS_EXTRA+=("-DKWS_AVAILABLE=1" "-I${SDK_DIR}/driver/kws/include")
-    KWS_SOURCES+=("${SDK_DIR}/driver/kws/src/kws_runtime.cpp")
 else
     CAMPPLUS_EXTRA+=("-I${CAMPPLUS_SRC}/include")
 fi
@@ -91,7 +116,7 @@ fi
     "${CAMPPLUS_SRC}/src/campplus.cpp" \
     "${KWS_SOURCES[@]}" \
     "${SDK_DIR}/framework/configui/apm-config.cpp" \
-    "${CAMPPLUS_LIBS[@]}" -ldl -pthread -Wl,--export-dynamic -Wl,--allow-shlib-undefined \
+    "${CAMPPLUS_LIBS[@]}" "${KWS_LIBS[@]}" -ldl -pthread -Wl,--export-dynamic -Wl,--allow-shlib-undefined \
     -o "${BUILD_DIR}/audio-pipeline"
 echo "Build done: ${BUILD_DIR}/audio-pipeline"
 
@@ -138,9 +163,6 @@ else
 fi
 
 if [[ -d "${AX650_SDK_ROOT}/include" && -d "${AX650_SDK_ROOT}/lib" ]]; then
-    AX650_SDK_ROOT="${AX650_SDK_ROOT}" CROSS_SYSROOT="${CROSS_SYSROOT}" CXX="${CXX}" \
-        "${SDK_DIR}/driver/ns/build-fastenhance.sh"
-
     # Qwen3 runs as a persistent subprocess.  Keeping it in a separate
     # executable isolates the AX-LLM lifetime from the realtime audio path.
     QWEN_BUILD_DIR="${BUILD_DIR}/qwen3-worker-cmake"
@@ -165,6 +187,18 @@ if [[ -d "${AX650_SDK_ROOT}/include" && -d "${AX650_SDK_ROOT}/lib" ]]; then
         -DAX650_SDK_DIR="${AX650_SDK_ROOT}"
     cmake --build "${HOJO_BUILD_DIR}" --target hojo-tts-resident -j2
     echo "Build done: ${BUILD_DIR}/hojo-tts-resident"
+
+    M5_BUILD_DIR="${BUILD_DIR}/m5-tts-cmake"
+    cmake -S "${SDK_DIR}/driver/tts/m5" -B "${M5_BUILD_DIR}" \
+        -DCMAKE_SYSTEM_NAME=Linux \
+        -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+        -DCMAKE_CXX_COMPILER="${CXX_PATH}" \
+        "${CMAKE_SYSROOT_ARGS[@]}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="${BUILD_DIR}" \
+        -DAX650_SDK_DIR="${AX650_SDK_ROOT}"
+    cmake --build "${M5_BUILD_DIR}" --target m5-tts-worker -j2
+    echo "Build done: ${BUILD_DIR}/m5-tts-worker"
 else
     echo "AX650_SDK_ROOT is unavailable; skipped AX650 runtime components." >&2
     RELEASE_COMPLETE=0
@@ -174,18 +208,25 @@ fi
 # skipped component, or include CMake caches and downloaded third-party sources.
 if [[ "${RELEASE_COMPLETE}" == 1 ]]; then
     (
-        RELEASE_FILES=(audio-pipeline run-alsa-apm libfastenhance.so qwen3-worker hojo-tts-resident)
+        RELEASE_FILES=(audio-pipeline run-alsa-apm libfastenhance.so libten-vad-cpu.so libonnxruntime.so.1 qwen3-worker hojo-tts-resident m5-tts-worker)
         for artifact in "${RELEASE_FILES[@]}"; do
             if [[ ! -s "${BUILD_DIR}/${artifact}" ]]; then
                 echo "Cannot package release: missing or empty build/${artifact}" >&2
                 exit 1
             fi
-            if [[ "${artifact}" != libfastenhance.so && ! -x "${BUILD_DIR}/${artifact}" ]]; then
+            if [[ "${artifact}" != *.so* && ! -x "${BUILD_DIR}/${artifact}" ]]; then
                 echo "Cannot package release: build/${artifact} is not executable" >&2
                 exit 1
             fi
         done
 
+        mapfile -t WETEXT_FILES < "${SDK_DIR}/driver/tts/m5/wetext-runtime-files.txt"
+        for artifact in "${WETEXT_FILES[@]}"; do
+            if [[ ! -s "${SDK_DIR}/${artifact}" ]]; then
+                echo "Cannot package release: missing or empty ${artifact}; run scripts/prepare-wetext.sh" >&2
+                exit 1
+            fi
+        done
         BUILD_DATE="$(date '+%Y%m%d-%H%M%S')"
         BUILD_TIMESTAMP="$(date '+%Y-%m-%dT%H:%M:%S%z')"
         cat > "${BUILD_DIR}/VERSION" <<EOF
@@ -197,7 +238,10 @@ EOF
         RELEASE_ARCHIVE="${SDK_DIR}/build_release_${BUILD_DATE}_${BUILD_GIT_VERSION}.tar.gz"
         RELEASE_TMP="$(mktemp "${SDK_DIR}/.build-release.XXXXXX")"
         trap 'rm -f -- "${RELEASE_TMP}"' EXIT
-        tar -czf "${RELEASE_TMP}" -C "${SDK_DIR}" "${RELEASE_FILES[@]/#/build/}"
+        tar -czf "${RELEASE_TMP}" -C "${SDK_DIR}" "${RELEASE_FILES[@]/#/build/}" \
+            driver/cpu/onnxruntime-headers/LICENSE "${ORT_NOTICES[@]}" "${WETEXT_FILES[@]}" \
+            driver/vad/cpu/vendor/LICENSE driver/vad/cpu/vendor/NOTICES \
+            driver/tts/m5/vendor/LICENSE driver/tts/m5/vendor/NOTICE driver/tts/m5/vendor/LICENSES
         tar -tzf "${RELEASE_TMP}" > /dev/null
         mv -f -- "${RELEASE_TMP}" "${RELEASE_ARCHIVE}"
         echo "Release packaged: ${RELEASE_ARCHIVE}"

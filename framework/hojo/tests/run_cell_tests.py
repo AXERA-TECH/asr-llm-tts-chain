@@ -39,7 +39,7 @@ extern "C" int AX_ASR_RunFile(void*, const char*, const char*, char** result) {
 ''')
     library = build / 'fake-asr.so'
     subprocess.run(['g++', '-shared', '-fPIC', str(asr), '-o', str(library)], check=True)
-    for scenario in ['normal', 'parts', 'mismatch', 'error', 'disconnect', 'empty',
+    for scenario in ['normal', 'parts', 'mismatch', 'reconcile', 'final_suffix', 'error', 'disconnect', 'empty',
                      'prepare_error', 'synth_error', 'disabled', 'filtered',
                      'translation_zh', 'translation_en', 'overflow_zh',
                      'overflow_en', 'overflow_audio', 'overflow_fallback']:
@@ -68,21 +68,31 @@ extern "C" int AX_ASR_RunFile(void*, const char*, const char*, char** result) {
         if scenario.startswith('overflow'):
             notice_phase = second if scenario == 'overflow_audio' else first
             assert notice_phase.count('NOTICE') == 1, events
-            assert sum(e.startswith('SYNTH') for e in notice_phase) == (1 if scenario == 'overflow_fallback' else 0), events
+            assert notice_phase.index('NOTICE') < notice_phase.index('QDONE 2' if scenario == 'overflow_audio' else 'QDONE 1'), events
+            assert sum(e.startswith('SYNTH') for e in notice_phase) == (
+                2 if scenario == 'overflow_fallback' else 0 if scenario == 'overflow_audio' else 1), events
             assert not any(e == 'PLAY' for e in notice_phase), events
             assert (root / 'tts with spaces' / 'queue-status.json').is_file()
+            assert len(list((root / 'tts with spaces').glob('20*.wav'))) == 2, events
             continue
         if scenario != 'disabled':
             assert next(i for i, e in enumerate(first) if e.startswith('PREPARE')) < first.index('QDONE 1')
-            expected = 0 if scenario in ('error', 'disconnect', 'empty', 'prepare_error', 'synth_error') else 2
+            expected = (0 if scenario in ('prepare_error', 'synth_error') else
+                        1 if scenario in ('error', 'disconnect', 'empty', 'mismatch') else 2)
             assert first.count('PLAY') == expected, events
+            if expected:
+                assert first.index('PLAY') < first.index('QDONE 1'), events
             assert second.count('PLAY') == (0 if scenario == 'disconnect' else 2), events
             # Every chunk is submitted to playback before the next SYNTH.
             for phase in [first, second]:
                 indices = [i for i, e in enumerate(phase) if e.startswith('SYNTH')]
                 for a, b in zip(indices, indices[1:]):
                     assert 'PLAY' in phase[a:b], events
+        spoken = [e for e in first if e.startswith('SYNTH')]
         if scenario == 'mismatch':
-            spoken = [e for e in first if e.startswith('SYNTH')]
-            assert spoken == ['SYNTH 9 Correct,', 'SYNTH 9 tail'], events
-    print('All Cell scheduling, tokenizer overlap and playback tests passed.')
+            assert spoken == ['SYNTH 13 错误，'], events
+        if scenario == 'reconcile':
+            assert spoken == ['SYNTH 13 你好，', 'SYNTH 13 朋友'], events
+        if scenario == 'final_suffix':
+            assert spoken == ['SYNTH 13 你好，', 'SYNTH 13 世界'], events
+    print('All Cell scheduling, synthesis overlap and playback tests passed.')

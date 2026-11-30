@@ -1,0 +1,6 @@
+build/libwetext_processor_c.so
+build/wetext-notices.txt
+models-for-asr-chain/tts/wetext/zh_tn_tagger.fst
+models-for-asr-chain/tts/wetext/zh_tn_verbalizer.fst
+models-for-asr-chain/tts/wetext/en_tn_tagger.fst
+models-for-asr-chain/tts/wetext/en_tn_verbalizer.fst

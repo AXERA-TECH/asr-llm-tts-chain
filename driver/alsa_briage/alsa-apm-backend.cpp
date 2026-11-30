@@ -12,6 +12,7 @@
 #include <iostream>
 #include <mutex>
 #include <numeric>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -102,10 +103,23 @@ class SampleQueue {
     return dropped;
   }
 
+  void AddMarker(playback_latency::Marker marker) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    markers_.push_back(marker);
+  }
+
   // Playback must not wait: unavailable input is filled with silence.
-  size_t ReadAvailable(int16_t* output, size_t count) {
+  size_t ReadAvailable(int16_t* output, size_t count, uint64_t output_offset,
+                       std::deque<playback_latency::Marker>& output_markers) {
     std::lock_guard<std::mutex> lock(mutex_);
     const size_t n = std::min(count, samples_.size());
+    while (!markers_.empty() && markers_.front().offset < read_offset_ + n) {
+      auto marker = markers_.front();
+      marker.offset = output_offset + (marker.offset - read_offset_);
+      output_markers.push_back(marker);
+      markers_.pop_front();
+    }
+    read_offset_ += n;
     for (size_t i = 0; i < n; ++i) {
       output[i] = samples_.front();
       samples_.pop_front();
@@ -124,6 +138,8 @@ class SampleQueue {
  private:
   const size_t capacity_;
   std::deque<int16_t> samples_;
+  std::deque<playback_latency::Marker> markers_;
+  uint64_t read_offset_ = 0;
   bool closed_ = false;
   std::mutex mutex_;
   std::condition_variable not_empty_;
@@ -146,11 +162,32 @@ uint32_t ReadLe32(const unsigned char* value) {
          (static_cast<uint32_t>(value[3]) << 24);
 }
 
+void LogPlaybackLatency(const playback_latency::Timing& timing, int64_t write, int64_t play) {
+  const auto elapsed = [](int64_t start, int64_t end) {
+    return start && end ? std::to_string((end - start + 500000) / 1000000) : "n/a";
+  };
+  std::ostringstream line;
+  // Qwen tokens can be logging concurrently without a trailing newline.
+  line << "\n[latency] segment=" << timing.segment_id << " reply=" << timing.reply_id
+       << " vad_to_asr_ms=" << elapsed(timing.vad_submit, timing.asr_begin)
+       << " asr_ms=" << elapsed(timing.asr_begin, timing.asr_end)
+       << " asr_to_qwen_ms=" << elapsed(timing.asr_end, timing.qwen_begin)
+       << " qwen_first_token_ms=" << elapsed(timing.qwen_begin, timing.qwen_first_token)
+       << " qwen_token_to_tts_ms=" << elapsed(timing.qwen_first_token, timing.tts_begin)
+       << " qwen_to_tts_ms=" << elapsed(timing.qwen_begin, timing.tts_begin)
+       << " tts_first_pcm_ms=" << elapsed(timing.tts_begin, timing.first_pcm)
+       << " pcm_to_monitor_ms=" << elapsed(timing.first_pcm, timing.monitor_send)
+       << " monitor_to_alsa_write_ms=" << elapsed(timing.monitor_send, write)
+       << " alsa_write_to_play_ms=" << elapsed(write, play)
+       << " vad_to_alsa_play_ms=" << elapsed(timing.vad_submit, play) << '\n';
+  std::cerr << line.str();
+}
+
 }  // namespace
 
 class AlsaApmBackend::Impl {
  public:
-  explicit Impl(AppConfig config)
+  explicit Impl(AppConfig config, int max_playback_buffer_ms)
       : config_(std::move(config)),
         frames_per_apm_frame_(config_.audio.capture_sample_rate_hz *
                               kApmFrameMs / 1000),
@@ -159,7 +196,8 @@ class AlsaApmBackend::Impl {
         playback_queue_(
             static_cast<size_t>(config_.audio.playback_sample_rate_hz) *
             config_.audio.playback_channels *
-            config_.buffers.application_buffer_ms / 1000),
+            std::min(config_.buffers.application_buffer_ms,
+                     max_playback_buffer_ms > 0 ? max_playback_buffer_ms : config_.buffers.application_buffer_ms) / 1000),
         recorded_queue_(
             static_cast<size_t>(config_.audio.capture_sample_rate_hz) *
             config_.buffers.application_buffer_ms / 1000) {}
@@ -284,6 +322,7 @@ class AlsaApmBackend::Impl {
         config_.apm.gain_adjustment.post_gain_factor;
     apm_->ApplyConfig(config);
 
+    playback_draining_.store(false);
     running_.store(true);
     if (config_.runtime.playback_enabled) {
       playback_thread_ = std::thread(&Impl::PlaybackLoop, this);
@@ -319,6 +358,13 @@ class AlsaApmBackend::Impl {
     apm_ = nullptr;
   }
 
+  bool DrainPlayback() {
+    if (!playback_pcm_) return true;
+    playback_draining_.store(true);
+    playback_thread_.join();
+    return running_.load() && snd_pcm_drain(playback_pcm_) >= 0;
+  }
+
   size_t WritePlayback(const int16_t* samples,
                        size_t count,
                        std::chrono::milliseconds timeout) {
@@ -327,6 +373,8 @@ class AlsaApmBackend::Impl {
     }
     return playback_queue_.Write(samples, count, timeout);
   }
+
+  void MarkPlayback(playback_latency::Marker onset) { playback_queue_.AddMarker(onset); }
 
   size_t ReadRecorded(int16_t* samples,
                       size_t count,
@@ -783,14 +831,34 @@ class AlsaApmBackend::Impl {
     return offset == frames;
   }
 
-  bool WritePlaybackPeriod(const int16_t* samples, snd_pcm_uframes_t frames) {
+  bool WritePlaybackPeriod(const int16_t* samples, snd_pcm_uframes_t frames,
+                           uint64_t period_offset, std::deque<playback_latency::Marker>& markers) {
     snd_pcm_uframes_t offset = 0;
+    const auto channels = static_cast<uint64_t>(config_.audio.playback_channels);
+    const auto rate = config_.audio.playback_sample_rate_hz;
     while (offset < frames && running_.load()) {
+      const bool marked = !markers.empty() && markers.front().offset < period_offset + frames * channels;
+      const auto started = marked ? playback_latency::NowNs() : 0;
       const snd_pcm_sframes_t result =
           snd_pcm_writei(playback_pcm_,
                          samples + offset * config_.audio.playback_channels,
                          frames - offset);
       if (result > 0) {
+        const auto chunk_start = period_offset + offset * channels;
+        const auto chunk_end = chunk_start + static_cast<uint64_t>(result) * channels;
+        if (marked && markers.front().offset < chunk_end) {
+          snd_pcm_sframes_t delay = 0;
+          const bool have_delay = snd_pcm_delay(playback_pcm_, &delay) >= 0;
+          const auto sampled = playback_latency::NowNs();
+          do {
+            const auto& marker = markers.front();
+            const auto frame = static_cast<int64_t>((marker.offset - chunk_start) / channels);
+            const auto frames_until_play = static_cast<int64_t>(delay) - result + frame;
+            const auto play = have_delay ? std::max<int64_t>(started, sampled + frames_until_play * 1000000000LL / rate) : 0;
+            LogPlaybackLatency(marker.timing, started, play);
+            markers.pop_front();
+          } while (!markers.empty() && markers.front().offset < chunk_end);
+        }
         offset += static_cast<snd_pcm_uframes_t>(result);
         continue;
       }
@@ -815,11 +883,18 @@ class AlsaApmBackend::Impl {
         static_cast<size_t>(playback_period_frames_) *
         config_.audio.playback_channels;
     std::vector<int16_t> device_period(period_samples);
+    std::deque<playback_latency::Marker> markers;
+    uint64_t period_offset = 0;
 
     while (running_.load()) {
       while (processed.size() < period_samples) {
         const size_t n = playback_queue_.ReadAvailable(
-            apm_frame.data(), apm_frame.size());
+            apm_frame.data(), apm_frame.size(), period_offset + processed.size(), markers);
+        if (n == 0 && playback_draining_.load()) {
+          if (processed.empty()) return;
+          processed.resize(period_samples, 0);
+          break;
+        }
         if (n < apm_frame.size()) {
           std::fill(apm_frame.begin() + n, apm_frame.end(), 0);
           playback_underrun_samples_.fetch_add(apm_frame.size() - n);
@@ -841,9 +916,10 @@ class AlsaApmBackend::Impl {
         device_period[i] = processed.front();
         processed.pop_front();
       }
-      if (!WritePlaybackPeriod(device_period.data(), playback_period_frames_)) {
+      if (!WritePlaybackPeriod(device_period.data(), playback_period_frames_, period_offset, markers)) {
         break;
       }
+      period_offset += period_samples;
 
       snd_pcm_sframes_t delay_frames = 0;
       if (snd_pcm_delay(playback_pcm_, &delay_frames) >= 0) {
@@ -928,6 +1004,7 @@ class AlsaApmBackend::Impl {
   rtc::scoped_refptr<webrtc::AudioProcessing> apm_;
   std::thread playback_thread_;
   std::thread capture_thread_;
+  std::atomic<bool> playback_draining_{false};
   std::atomic<bool> running_{false};
   std::atomic<bool> input_finished_{false};
   std::atomic<int> playback_delay_ms_{0};
@@ -939,8 +1016,8 @@ class AlsaApmBackend::Impl {
 
 AlsaApmBackend::AlsaApmBackend() : AlsaApmBackend(AppConfig()) {}
 
-AlsaApmBackend::AlsaApmBackend(AppConfig config)
-    : impl_(std::make_unique<Impl>(std::move(config))) {}
+AlsaApmBackend::AlsaApmBackend(AppConfig config, int max_playback_buffer_ms)
+    : impl_(std::make_unique<Impl>(std::move(config), max_playback_buffer_ms)) {}
 
 AlsaApmBackend::~AlsaApmBackend() = default;
 
@@ -952,12 +1029,18 @@ void AlsaApmBackend::Stop() {
   impl_->Stop();
 }
 
+bool AlsaApmBackend::DrainPlayback() {
+  return impl_->DrainPlayback();
+}
+
 size_t AlsaApmBackend::WritePlayback(
     const int16_t* samples,
     size_t sample_count,
     std::chrono::milliseconds timeout) {
   return impl_->WritePlayback(samples, sample_count, timeout);
 }
+
+void AlsaApmBackend::MarkPlayback(playback_latency::Marker onset) { impl_->MarkPlayback(onset); }
 
 size_t AlsaApmBackend::ReadRecorded(
     int16_t* samples,

@@ -1,16 +1,10 @@
 #include "fastenhancer.hpp"
 
-#include "ax_engine_api.h"
-#include "ax_engine_type.h"
-#include "ax_sys_api.h"
+#include "../../cpu/ort_model.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstring>
-#include <fstream>
-#include <limits>
-#include <new>
 
 namespace {
 
@@ -89,178 +83,30 @@ bool FastEnhancer::fail(const std::string& message) {
 }
 
 void FastEnhancer::shutdown() {
-    if (io_ != nullptr) {
-        auto* io = static_cast<AX_ENGINE_IO_T*>(io_);
-        if (io->pInputs != nullptr) {
-            for (AX_U32 i = 0; i < io->nInputSize; ++i) {
-                if (io->pInputs[i].pVirAddr != nullptr) {
-                    AX_SYS_MemFree(io->pInputs[i].phyAddr, io->pInputs[i].pVirAddr);
-                }
-            }
-        }
-        if (io->pOutputs != nullptr) {
-            for (AX_U32 i = 0; i < io->nOutputSize; ++i) {
-                if (io->pOutputs[i].pVirAddr != nullptr) {
-                    AX_SYS_MemFree(io->pOutputs[i].phyAddr, io->pOutputs[i].pVirAddr);
-                }
-            }
-        }
-        delete[] io->pInputs;
-        delete[] io->pOutputs;
-        delete io;
-        io_ = nullptr;
-    }
-    if (handle_ != nullptr) {
-        AX_ENGINE_DestroyHandle(handle_);
-        handle_ = nullptr;
-    }
-    if (engine_initialized_) {
-        AX_ENGINE_Deinit();
-        engine_initialized_ = false;
-    }
-    if (system_initialized_) {
-        AX_SYS_Deinit();
-        system_initialized_ = false;
-    }
-    loaded_ = false;
-    model_data_.clear();
+    model_.reset();
 }
 
 bool FastEnhancer::load(const std::string& model_path) {
     shutdown();
     last_error_.clear();
-
-    std::ifstream input(model_path, std::ios::binary | std::ios::ate);
-    if (!input) return fail("cannot open model: " + model_path);
-    const std::streamoff end = input.tellg();
-    if (end <= 0 || static_cast<unsigned long long>(end) >
-                        std::numeric_limits<AX_U32>::max()) {
-        return fail("invalid model size: " + model_path);
-    }
-    model_data_.resize(static_cast<std::size_t>(end));
-    input.seekg(0);
-    if (!input.read(reinterpret_cast<char*>(model_data_.data()), end)) {
-        return fail("cannot read model: " + model_path);
-    }
-
-    AX_S32 status = AX_SYS_Init();
-    if (status != 0) return fail("AX_SYS_Init failed: " + std::to_string(status));
-    system_initialized_ = true;
-
-    AX_ENGINE_NPU_ATTR_T attributes{};
-    // BIG_LITTLE exposes affinity 0x1 as the two-core BIG partition for
-    // SenseVoice uses affinity 0x1; FastEnhance uses the single-core LITTLE
-    // realtime partition at affinity 0x2.
-    attributes.eHardMode = AX_ENGINE_VIRTUAL_NPU_BIG_LITTLE;
-    status = AX_ENGINE_Init(&attributes);
-    if (status != 0) {
-        fail("AX_ENGINE_Init failed: " + std::to_string(status));
-        shutdown();
-        return false;
-    }
-    engine_initialized_ = true;
-
-    status = AX_ENGINE_CreateHandle(&handle_, model_data_.data(),
-                                    static_cast<AX_U32>(model_data_.size()));
-    if (status != 0 || handle_ == nullptr) {
-        fail("AX_ENGINE_CreateHandle failed: " + std::to_string(status));
-        shutdown();
-        return false;
-    }
-    // FastEnhance is an NPU1 model and runs on the LITTLE one-core partition.
-    AX_ENGINE_NPU_ATTR_T active_attributes{};
-    status = AX_ENGINE_GetVNPUAttr(&active_attributes);
-    if (status != 0) {
-        fail("AX_ENGINE_GetVNPUAttr failed: " + std::to_string(status));
-        shutdown();
-        return false;
-    }
-    if (active_attributes.eHardMode != AX_ENGINE_VIRTUAL_NPU_BIG_LITTLE) {
-        fail("FastEnhance requires AX_ENGINE_VIRTUAL_NPU_BIG_LITTLE");
-        shutdown();
-        return false;
-    }
-    const AX_ENGINE_NPU_SET_T single_vnpu =
-        static_cast<AX_ENGINE_NPU_SET_T>(0x2U);
-    if (AX_ENGINE_SetAffinity(handle_, single_vnpu) != 0) {
-        AX_ENGINE_NPU_SET_T actual = 0;
-        if (AX_ENGINE_GetAffinity(handle_, &actual) != 0 ||
-            actual != single_vnpu) {
-            fail("AX_ENGINE_SetAffinity(VNPU1 single-core) failed");
-            shutdown();
-            return false;
-        }
-    }
-    status = AX_ENGINE_CreateContext(handle_);
-    if (status != 0) {
-        fail("AX_ENGINE_CreateContext failed: " + std::to_string(status));
-        shutdown();
-        return false;
-    }
-
-    AX_ENGINE_IO_INFO_T* info = nullptr;
-    status = AX_ENGINE_GetIOInfo(handle_, &info);
-    if (status != 0 || info == nullptr || info->nInputSize != 3 || info->nOutputSize != 3) {
-        fail("unexpected model I/O layout");
-        shutdown();
-        return false;
-    }
-    constexpr AX_U32 spectrum_bytes = kModelBins * 2 * sizeof(float);
-    constexpr AX_U32 cache_bytes = kGruElements * sizeof(float);
-    if (info->pInputs[0].nSize < spectrum_bytes || info->pOutputs[0].nSize < spectrum_bytes ||
-        info->pInputs[1].nSize < cache_bytes || info->pInputs[2].nSize < cache_bytes ||
-        info->pOutputs[1].nSize < cache_bytes || info->pOutputs[2].nSize < cache_bytes) {
-        fail("model I/O buffers do not match the 48 kHz FastEnhancer model");
-        shutdown();
-        return false;
-    }
-
-    auto* io = new (std::nothrow) AX_ENGINE_IO_T{};
-    if (io == nullptr) {
-        fail("cannot allocate AX_ENGINE I/O descriptor");
-        shutdown();
-        return false;
-    }
-    io_ = io;
-    io->nInputSize = info->nInputSize;
-    io->nOutputSize = info->nOutputSize;
-    io->pInputs = new (std::nothrow) AX_ENGINE_IO_BUFFER_T[io->nInputSize]{};
-    io->pOutputs = new (std::nothrow) AX_ENGINE_IO_BUFFER_T[io->nOutputSize]{};
-    if (io->pInputs == nullptr || io->pOutputs == nullptr) {
-        fail("cannot allocate AX_ENGINE buffer descriptors");
-        shutdown();
-        return false;
-    }
-
-    for (AX_U32 i = 0; i < io->nInputSize; ++i) {
-        io->pInputs[i].nSize = info->pInputs[i].nSize;
-        status = AX_SYS_MemAlloc(&io->pInputs[i].phyAddr, &io->pInputs[i].pVirAddr,
-                                 io->pInputs[i].nSize, 128,
-                                 reinterpret_cast<const AX_S8*>("fastenhancer"));
-        if (status != 0) {
-            fail("AX_SYS_MemAlloc input failed: " + std::to_string(status));
-            shutdown();
-            return false;
-        }
-        std::memset(io->pInputs[i].pVirAddr, 0, io->pInputs[i].nSize);
-    }
-    for (AX_U32 i = 0; i < io->nOutputSize; ++i) {
-        io->pOutputs[i].nSize = info->pOutputs[i].nSize;
-        status = AX_SYS_MemAlloc(&io->pOutputs[i].phyAddr, &io->pOutputs[i].pVirAddr,
-                                 io->pOutputs[i].nSize, 128,
-                                 reinterpret_cast<const AX_S8*>("fastenhancer"));
-        if (status != 0) {
-            fail("AX_SYS_MemAlloc output failed: " + std::to_string(status));
-            shutdown();
-            return false;
-        }
+    try {
+        auto model = std::make_unique<cpu_inference::FloatModel>(model_path);
+        if (model->InputSize("comp_spec") != kModelBins * 2 ||
+            model->OutputSize("mask") != kModelBins * 2 ||
+            model->InputSize("cache_in_0") != kGruElements ||
+            model->InputSize("cache_in_1") != kGruElements ||
+            model->OutputSize("cache_out_0") != kGruElements ||
+            model->OutputSize("cache_out_1") != kGruElements)
+            return fail("model I/O does not match the 48 kHz FastEnhance ABI");
+        model_ = std::move(model);
+    } catch (const std::exception& error) {
+        return fail(error.what());
     }
 
     stft_cache_.fill(0.0f);
     istft_cache_.fill(0.0f);
     gru_cache_0_.fill(0.0f);
     gru_cache_1_.fill(0.0f);
-    loaded_ = true;
     return true;
 }
 
@@ -297,22 +143,22 @@ void FastEnhancer::istft(const float* spectrum, float* output) {
 }
 
 bool FastEnhancer::run_core(const float* compressed_spectrum, float* mask) {
-    constexpr std::size_t spectrum_bytes = kModelBins * 2 * sizeof(float);
-    constexpr std::size_t cache_bytes = kGruElements * sizeof(float);
-    auto* io = static_cast<AX_ENGINE_IO_T*>(io_);
-    std::memcpy(io->pInputs[0].pVirAddr, compressed_spectrum, spectrum_bytes);
-    std::memcpy(io->pInputs[1].pVirAddr, gru_cache_0_.data(), cache_bytes);
-    std::memcpy(io->pInputs[2].pVirAddr, gru_cache_1_.data(), cache_bytes);
-    const AX_S32 status = AX_ENGINE_RunSync(handle_, io);
-    if (status != 0) return fail("AX_ENGINE_RunSync failed: " + std::to_string(status));
-    std::memcpy(mask, io->pOutputs[0].pVirAddr, spectrum_bytes);
-    std::memcpy(gru_cache_0_.data(), io->pOutputs[1].pVirAddr, cache_bytes);
-    std::memcpy(gru_cache_1_.data(), io->pOutputs[2].pVirAddr, cache_bytes);
-    return true;
+    try {
+        model_->SetInput("comp_spec", compressed_spectrum, kModelBins * 2);
+        model_->SetInput("cache_in_0", gru_cache_0_.data(), gru_cache_0_.size());
+        model_->SetInput("cache_in_1", gru_cache_1_.data(), gru_cache_1_.size());
+        model_->Run();
+        std::copy_n(model_->Output("mask").data(), kModelBins * 2, mask);
+        std::copy_n(model_->Output("cache_out_0").data(), kGruElements, gru_cache_0_.begin());
+        std::copy_n(model_->Output("cache_out_1").data(), kGruElements, gru_cache_1_.begin());
+        return true;
+    } catch (const std::exception& error) {
+        return fail(error.what());
+    }
 }
 
 bool FastEnhancer::process(const float* input, float* output) {
-    if (!loaded_) return fail("model is not loaded");
+    if (!model_) return fail("model is not loaded");
 
     std::array<float, kFrequencyBins * 2> spectrum{};
     std::array<float, kModelBins * 2> compressed{};

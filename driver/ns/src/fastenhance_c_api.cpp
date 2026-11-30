@@ -8,12 +8,8 @@ namespace {
 thread_local std::string g_create_error;
 }
 
-extern "C" void* fastenhance_create(const char* model_path, int npu_core) {
+extern "C" void* fastenhance_create(const char* model_path, int /*legacy_slot*/) {
   g_create_error.clear();
-  if (npu_core != 0) {
-    g_create_error = "FastEnhance requires NPU core 0";
-    return nullptr;
-  }
   if (model_path == nullptr || *model_path == '\0') {
     g_create_error = "FastEnhance model path is empty";
     return nullptr;

@@ -4,6 +4,9 @@
 #include "ax_asr_api.h"
 #include "campplus.h"
 #include "hojo/text_chunks.h"
+#include "playback_latency.h"
+#include "../driver/tts/m5/stream_protocol.h"
+#include "m5/text_normalization.h"
 #ifdef KWS_AVAILABLE
 #include "kws_runtime.h"
 #endif
@@ -28,6 +31,7 @@
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -48,14 +52,11 @@
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 using WallClock = std::chrono::system_clock;
+using ReplyTiming = std::shared_ptr<playback_latency::Timing>;
+using TtsPlayback = std::function<void(std::vector<int16_t>, const ReplyTiming&)>;
 
-// FastEnhance and the prebuilt TEN-VAD library both initialize AX Engine in
-// this process. TEN-VAD was built with VIRTUAL_NPU_DISABLE hard-coded, so
-// interpose its AX Engine calls and enforce one process-wide BIG_LITTLE
-// policy. On AX650, affinity 0x1 is the BIG two-core partition required by
-// NPU2 SenseVoice models, while affinity 0x2 is the LITTLE single-core
-// partition used by the NPU1 FastEnhance and TEN-VAD models.
-
+// SenseVoice and optional CAMPPlus share this process. Keep their AX Engine
+// mode compatible with the independent Qwen and M5 worker processes.
 void* ResolveAxEngineSymbol(const char* name) {
   static void* engine = dlopen("libax_engine.so", RTLD_NOW | RTLD_LOCAL);
   return engine != nullptr ? dlsym(engine, name) : nullptr;
@@ -97,35 +98,36 @@ extern "C" int32_t AX_ENGINE_CreateHandle(void** handle, const void* model,
   static auto destroy = reinterpret_cast<DestroyFn>(
       ResolveAxEngineSymbol("AX_ENGINE_DestroyHandle"));
   if (real_create == nullptr || set_affinity == nullptr ||
-      get_affinity == nullptr || destroy == nullptr)
+      get_affinity == nullptr || get_model_type == nullptr || destroy == nullptr)
     return -1;
   const int32_t status = real_create(handle, model, size);
   if (status != 0) return status;
 
   int32_t model_type = -1;
-  const int32_t model_type_status =
-      get_model_type ? get_model_type(*handle, &model_type) : -1;
-  const uint32_t kRealtimeVnpu = (model_type == 1) ? 0x1U : 0x2U;
-  const int32_t affinity_status = set_affinity(*handle, kRealtimeVnpu);
+  // The SenseVoice DSO uses this legacy entry point to load its model.
+  if (get_model_type(*handle, &model_type) != 0 || model_type != 1) {
+    std::cerr << "[asr] SenseVoice requires an NPU2/BIG model, model_type="
+              << model_type << "\n";
+    destroy(*handle);
+    *handle = nullptr;
+    return -1;
+  }
+  constexpr uint32_t affinity = 0x1U;
+  const int32_t affinity_status = set_affinity(*handle, affinity);
   uint32_t actual = 0;
   const int32_t query_status = get_affinity(*handle, &actual);
   if (affinity_status != 0 || query_status != 0 ||
-      actual != kRealtimeVnpu) {
-    std::cerr << "error: cannot bind realtime model to affinity=0x"
-              << std::hex << kRealtimeVnpu << ", set_status=0x"
+      actual != affinity) {
+    std::cerr << "error: cannot bind audio model to affinity=0x"
+              << std::hex << affinity << ", set_status=0x"
               << affinity_status << ", query_status=0x" << query_status
               << ", actual=0x" << actual << std::dec;
-    if (model_type_status == 0) std::cerr << ", model_type=" << model_type;
     std::cerr << "\n";
     destroy(*handle);
     *handle = nullptr;
     return affinity_status != 0 ? affinity_status : -1;
   }
-  std::cerr << "[npu] realtime affinity=0x" << std::hex << kRealtimeVnpu
-            << std::dec;
-  std::cerr << (kRealtimeVnpu == 0x1 ? " (NPU2/BIG, two cores)" : " (NPU1/LITTLE, one core)");
-  if (model_type_status == 0) std::cerr << " model_type=" << model_type;
-  std::cerr << "\n";
+  std::cerr << "[npu] SenseVoice affinity=0x1 (NPU2/BIG)\n";
   return 0;
 }
 
@@ -205,6 +207,15 @@ class BlockingQueue {
     not_full_.notify_one();
     return true;
   }
+  bool TryPop(T* value, bool* drained) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    *drained = closed_ && q_.empty();
+    if (q_.empty()) return false;
+    *value = std::move(q_.front());
+    q_.pop_front();
+    not_full_.notify_one();
+    return true;
+  }
   bool TryDropOldest() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (q_.empty()) return false;
@@ -232,66 +243,38 @@ class BlockingQueue {
   bool closed_ = false;
 };
 
-// One lease covers a whole ASR -> LLM -> TTS Cell, including PCM delivery.
-// ResultWorker admits Cells in FIFO order; flock extends exclusion to other
-// pipeline processes. Audio capture, NPU1 and playback remain independent.
-class Npu2CellArbiter {
+// ASR and Qwen lease BIG for inference. The selected TTS shares LITTLE with CAMPPlus.
+class NpuPartitionLock {
  public:
   class Lease {
    public:
-    explicit Lease(Npu2CellArbiter* owner) : owner_(owner), lock_(owner->mutex_) {
-      while (flock(owner_->lock_fd_, LOCK_EX) != 0) {
-        if (errno != EINTR) throw std::runtime_error("cannot acquire NPU2 Cell lock");
-      }
-    }
+    explicit Lease(NpuPartitionLock* owner) : owner_(owner) { if (owner_) owner_->Lock(); }
     Lease(const Lease&) = delete;
     Lease& operator=(const Lease&) = delete;
-    ~Lease() { flock(owner_->lock_fd_, LOCK_UN); }
+    ~Lease() { if (owner_) owner_->Unlock(); }
    private:
-    Npu2CellArbiter* owner_;
-    std::unique_lock<std::mutex> lock_;
+    NpuPartitionLock* owner_;
   };
-  explicit Npu2CellArbiter(const std::string& lock_file) {
+  explicit NpuPartitionLock(const std::string& lock_file) {
     lock_fd_ = open(lock_file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
-    if (lock_fd_ < 0) throw std::runtime_error("cannot open NPU2 lock: " + lock_file);
+    if (lock_fd_ < 0) throw std::runtime_error("cannot open NPU lock: " + lock_file);
   }
-  ~Npu2CellArbiter() { if (lock_fd_ >= 0) close(lock_fd_); }
+  ~NpuPartitionLock() { close(lock_fd_); }
   Lease Acquire() { return Lease(this); }
+  void Lock() {
+    std::unique_lock<std::mutex> guard(mutex_);
+    while (flock(lock_fd_, LOCK_EX) != 0) {
+      if (errno != EINTR) throw std::runtime_error("cannot acquire NPU lock");
+    }
+    guard.release();
+  }
+  void Unlock() {
+    flock(lock_fd_, LOCK_UN);
+    mutex_.unlock();
+  }
  private:
   int lock_fd_ = -1;
   std::mutex mutex_;
-};
-
-class NpuArbiter {
- public:
-  void FastLock() {
-    std::unique_lock<std::mutex> lock(mutex_);
-    ++fast_waiters_;
-    cv_.wait(lock, [&] { return !active_; });
-    --fast_waiters_;
-    active_ = true;
-  }
-  void VadLock() {
-    std::unique_lock<std::mutex> lock(mutex_);
-    ++vad_waiters_;
-    cv_.wait(lock, [&] { return !active_ && fast_waiters_ == 0; });
-    --vad_waiters_;
-    active_ = true;
-  }
-  void KwsLock() {
-    std::unique_lock<std::mutex> lock(mutex_);
-    cv_.wait(lock, [&] {
-      return !active_ && fast_waiters_ == 0 && vad_waiters_ == 0;
-    });
-    active_ = true;
-  }
-  void Unlock() { std::lock_guard<std::mutex> lock(mutex_); active_ = false; cv_.notify_all(); }
- private:
-  std::mutex mutex_;
-  std::condition_variable cv_;
-  bool active_ = false;
-  int fast_waiters_ = 0;
-  int vad_waiters_ = 0;
 };
 
 class Timing {
@@ -302,7 +285,7 @@ class Timing {
     std::lock_guard<std::mutex> lock(mutex_);
     const double total = static_cast<double>(total_ns_) / 1e6;
     const double elapsed = std::max(1.0, static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start_).count()) / 1e6);
-    std::cerr << "[npu] " << name_ << " calls=" << calls_
+    std::cerr << "[cpu] " << name_ << " calls=" << calls_
               << " last=" << last_ns_ / 1e6 << "ms avg=" << (calls_ ? total / calls_ : 0)
               << "ms max=" << max_ns_ / 1e6 << "ms busy=" << total << "ms util=" << total * 100 / elapsed << "%\n";
   }
@@ -315,8 +298,8 @@ class Timing {
 
 class FastEnhance {
  public:
-  FastEnhance(const apm_example::AppConfig& config, NpuArbiter* arbiter)
-      : enabled(config.fastenhance.enabled), arbiter_(arbiter), timing_("fastenhance") {
+  explicit FastEnhance(const apm_example::AppConfig& config)
+      : enabled(config.fastenhance.enabled), timing_("fastenhance") {
     if (!enabled) return;
     const std::string library = ResolveLibrary(config.fastenhance.library);
     library_ = dlopen(library.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -342,9 +325,7 @@ class FastEnhance {
     std::array<float, kEnhanceHop> source{}, target{};
     for (size_t i = 0; i < kEnhanceHop; ++i) source[i] = in[i] / 32768.0f;
     const auto begin = Clock::now();
-    arbiter_->FastLock();
     const int status = process_(handle_, source.data(), target.data());
-    arbiter_->Unlock();
     timing_.Add(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
     if (status != 0) throw std::runtime_error("fastenhance_process failed: " + std::to_string(status));
     for (size_t i = 0; i < kEnhanceHop; ++i) {
@@ -361,7 +342,6 @@ class FastEnhance {
   using ProcessFn = int (*)(void*, const float*, float*);
   using Destroy = void (*)(void*);
   bool enabled;
-  NpuArbiter* arbiter_;
   Timing timing_;
   void* library_ = nullptr;
   void* handle_ = nullptr;
@@ -373,29 +353,25 @@ class FastEnhance {
 
 class TenVad {
  public:
-  TenVad(const apm_example::AppConfig& config, NpuArbiter* arbiter)
-      : enabled_(config.vad.enabled), hop_(std::max(1, static_cast<int>(std::lround(kRateOut * config.vad.hop_ms / 1000.0)))), threshold_(config.vad.threshold), arbiter_(arbiter), timing_("ten-vad") {
+  explicit TenVad(const apm_example::AppConfig& config)
+      : enabled_(config.vad.enabled), hop_(std::max(1, static_cast<int>(std::lround(kRateOut * config.vad.hop_ms / 1000.0)))), threshold_(config.vad.threshold), timing_("ten-vad") {
     if (!enabled_) return;
     const std::string library = ResolveLibrary(config.vad.library);
     library_ = dlopen(library.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!library_) throw std::runtime_error("cannot load TEN-VAD: " + std::string(dlerror()));
-    create_ = reinterpret_cast<Create>(dlsym(library_, "ten_vad_create"));
+    create_ = reinterpret_cast<Create>(dlsym(library_, "ten_vad_create_from_model"));
     process_ = reinterpret_cast<ProcessFn>(dlsym(library_, "ten_vad_process"));
     destroy_ = reinterpret_cast<Destroy>(dlsym(library_, "ten_vad_destroy"));
     if (!create_ || !process_ || !destroy_) throw std::runtime_error("invalid TEN-VAD ABI");
-    const fs::path old = fs::current_path();
-    fs::current_path(fs::path(config.vad.model_path).parent_path());
-    if (create_(&handle_, hop_, threshold_) != 0) { fs::current_path(old); throw std::runtime_error("ten_vad_create failed"); }
-    fs::current_path(old);
+    if (create_(&handle_, hop_, threshold_, config.vad.model_path.c_str()) != 0)
+      throw std::runtime_error("TEN-VAD CPU could not open model: " + config.vad.model_path);
   }
   ~TenVad() { Close(); }
   bool Process(const std::vector<int16_t>& samples) {
     if (!enabled_) return true;
     float probability = 0.0f; int flag = 0;
     const auto begin = Clock::now();
-    arbiter_->VadLock();
     const int status = process_(handle_, samples.data(), samples.size(), &probability, &flag);
-    arbiter_->Unlock();
     timing_.Add(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
     if (status != 0) throw std::runtime_error("ten_vad_process failed: " + std::to_string(status));
     return flag != 0;
@@ -404,13 +380,12 @@ class TenVad {
   void Close() { if (handle_ && destroy_) destroy_(&handle_); handle_ = nullptr; if (library_) dlclose(library_); library_ = nullptr; }
   void Report() const { timing_.Report(); }
  private:
-  using Create = int (*)(ten_vad_handle_t*, size_t, float);
+  using Create = int (*)(ten_vad_handle_t*, size_t, float, const char*);
   using ProcessFn = int (*)(ten_vad_handle_t, const int16_t*, size_t, float*, int*);
   using Destroy = int (*)(ten_vad_handle_t*);
   bool enabled_;
   int hop_;
   float threshold_;
-  NpuArbiter* arbiter_;
   Timing timing_;
   void* library_ = nullptr;
   ten_vad_handle_t handle_ = nullptr;
@@ -461,11 +436,12 @@ struct Segment {
   std::vector<std::size_t> join_points;
   std::vector<Part> parts;
   WallClock::time_point wall_start, wall_end;
+  playback_latency::Timing timing;
 };
 
 class Accumulator {
  public:
-  Accumulator(const apm_example::AppConfig& c, NpuArbiter* arbiter,
+  Accumulator(const apm_example::AppConfig& c, NpuPartitionLock* arbiter,
               std::function<void(Segment)> submit)
       : min_burst_(c.vad.min_speech_ms * kRateOut / 1000),
         min_segment_(std::max(1, static_cast<int>(std::lround(c.vad.min_segment_seconds * kRateOut)))),
@@ -473,7 +449,7 @@ class Accumulator {
         trailing_(std::max(1, static_cast<int>(std::lround(c.vad.trailing_silence_seconds * kRateOut)))),
         submit_(std::move(submit)),
         campplus_(c.campplus,
-                  arbiter ? [arbiter] { arbiter->VadLock(); } : std::function<void()>{},
+                  arbiter ? [arbiter] { arbiter->Lock(); } : std::function<void()>{},
                   arbiter ? [arbiter] { arbiter->Unlock(); } : std::function<void()>{}),
         start_wall_(WallClock::now()) {
     std::cerr << "[vad] accumulator min=" << min_segment_ / static_cast<double>(kRateOut)
@@ -672,12 +648,14 @@ constexpr const char* kEnglishTranslationRules =
 class LlmWorker {
  public:
   LlmWorker(const apm_example::AppConfig& c,
-            std::function<void(const std::string&)> on_begin,
+            std::function<void(const std::string&, const ReplyTiming&)> on_begin,
             std::function<void(const std::string&)> on_token,
-            std::function<void(const std::string&, bool)> on_end)
+            std::function<void(const std::string&, bool, Clock::time_point)> on_end,
+            NpuPartitionLock* npu2 = nullptr)
       : config_(c.llm),
         on_begin_(std::move(on_begin)), on_token_(std::move(on_token)),
-        on_end_(std::move(on_end)), tts_enabled_(c.hojo_tts.enabled) {
+        on_end_(std::move(on_end)), tts_enabled_(c.EnabledTtsCount() != 0),
+        npu2_(npu2) {
     if (!config_.enabled) return;
     if (!Start()) {
       std::cerr << "[llm] Qwen3 worker disabled after startup failure\n";
@@ -690,7 +668,7 @@ class LlmWorker {
 
   bool active() const { return active_; }
 
-  void ProcessAsrResult(const std::string& result) {
+  void ProcessAsrResult(const std::string& result, const playback_latency::Timing& asr_timing = {}) {
     if (!active_) return;
     std::stringstream lines(result);
     std::string line;
@@ -719,7 +697,12 @@ class LlmWorker {
           job.output_prefix = "[zh]";
         }
       }
-      Process(job);
+      ReplyTiming timing;
+      if (tts_enabled_ && asr_timing.vad_submit) {
+        timing = std::make_shared<playback_latency::Timing>(asr_timing);
+        timing->reply_id = ++reply_id_;
+      }
+      Process(job, timing);
     }
   }
 
@@ -926,12 +909,15 @@ class LlmWorker {
     return true;
   }
 
-  void Process(const LlmJob& job) {
+  void Process(const LlmJob& job, const ReplyTiming& timing) {
     bool success = false;
     std::string final_text;
-    if (on_begin_) on_begin_(job.output_prefix);
+    Clock::time_point finished;
+    if (on_begin_) on_begin_(job.output_prefix, timing);
     try {
+      NpuPartitionLock::Lease lease(npu2_);
       const uint32_t size = static_cast<uint32_t>(job.prompt.size());
+      if (timing) timing->qwen_begin = playback_latency::NowNs();
       if (!WriteAllFd(input_fd_, &size, sizeof(size)) ||
           !WriteAllFd(input_fd_, job.prompt.data(), job.prompt.size()))
         throw std::runtime_error("worker input pipe closed");
@@ -942,9 +928,12 @@ class LlmWorker {
         if (!ReadFrame(response_fd_, &type, &payload))
           throw std::runtime_error("worker response pipe closed");
         if (type == 'T') {
+          if (timing && !timing->qwen_first_token && !payload.empty())
+            timing->qwen_first_token = playback_latency::NowNs();
           if (config_.stream_tokens) std::cerr << payload << std::flush;
           if (on_token_) on_token_(payload);
         } else if (type == 'D') {
+          finished = Clock::now();
           final_text = std::move(payload);
           SaveResult(job, job.output_prefix + final_text);
           success = true;
@@ -958,9 +947,7 @@ class LlmWorker {
       std::cerr << "[llm] " << error.what() << "\n";
     }
     if (config_.stream_tokens) std::cerr << '\n';
-    // This drains prepared TTS chunks before the next ASR Cell is admitted.
-    // On failure it discards partial text instead of speaking an incomplete reply.
-    if (on_end_) on_end_(final_text, success);
+    if (on_end_) on_end_(final_text, success, finished);
   }
 
   void SaveResult(const LlmJob& job, const std::string& response) const {
@@ -979,22 +966,35 @@ class LlmWorker {
   }
 
   apm_example::AppConfig::Llm config_;
-  std::function<void(const std::string&)> on_begin_, on_token_;
-  std::function<void(const std::string&, bool)> on_end_;
+  std::function<void(const std::string&, const ReplyTiming&)> on_begin_;
+  std::function<void(const std::string&)> on_token_;
+  std::function<void(const std::string&, bool, Clock::time_point)> on_end_;
   bool tts_enabled_ = false;
+  NpuPartitionLock* npu2_;
   pid_t pid_ = -1;
   int input_fd_ = -1;
   int response_fd_ = -1;
   bool active_ = false;
   bool closed_ = false;
+  uint64_t reply_id_ = 0;
 };
 
 class PlaybackMixer {
  public:
-  void AppendTts(std::vector<int16_t> samples) {
+  void AppendTts(std::vector<int16_t> samples, const ReplyTiming& timing = {}) {
     if (samples.empty()) return;
     std::lock_guard<std::mutex> lock(mutex_);
-    tts_.push_back(std::move(samples));
+    std::optional<playback_latency::Marker> mark;
+    if (timing && timing->reply_id != marked_reply_) {
+      // First TTS sample at or above -45 dBFS peak, before monitor mixing.
+      const auto onset = std::find_if(samples.begin(), samples.end(),
+                                     [](int16_t value) { return std::abs(value) >= 185; });
+      if (onset != samples.end()) {
+        mark = playback_latency::Marker{static_cast<uint64_t>(onset - samples.begin()), *timing};
+        marked_reply_ = timing->reply_id;
+      }
+    }
+    tts_.push_back({std::move(samples), std::move(mark)});
   }
 
   void ClearTts() {
@@ -1008,14 +1008,22 @@ class PlaybackMixer {
     return tts_.size();
   }
 
-  void Mix(std::vector<int16_t>* monitor, bool monitor_enabled) {
+  void Mix(std::vector<int16_t>* monitor, bool monitor_enabled,
+           std::vector<playback_latency::Marker>* marks = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (int16_t& sample : *monitor) {
+    for (size_t i = 0; i < monitor->size(); ++i) {
+      auto& sample = (*monitor)[i];
       const int base = monitor_enabled ? sample : 0;
-      const int tts = tts_.empty() ? 0 : tts_.front()[offset_++];
-      if (!tts_.empty() && offset_ == tts_.front().size()) {
-        tts_.pop_front();
-        offset_ = 0;
+      int tts = 0;
+      if (!tts_.empty()) {
+        const auto& block = tts_.front();
+        if (marks && block.mark && block.mark->offset == offset_)
+          marks->push_back({i, block.mark->timing});
+        tts = block.samples[offset_++];
+        if (offset_ == block.samples.size()) {
+          tts_.pop_front();
+          offset_ = 0;
+        }
       }
       sample = static_cast<int16_t>(
           std::max(-32768, std::min(32767, base + tts)));
@@ -1023,9 +1031,14 @@ class PlaybackMixer {
   }
 
  private:
+  struct Block {
+    std::vector<int16_t> samples;
+    std::optional<playback_latency::Marker> mark;
+  };
   mutable std::mutex mutex_;
-  std::deque<std::vector<int16_t>> tts_;
+  std::deque<Block> tts_;
   std::size_t offset_ = 0;
+  uint64_t marked_reply_ = 0;
 };
 
 uint16_t ReadLe16(const unsigned char* input) {
@@ -1116,11 +1129,12 @@ bool LoadWavForPlayback(const fs::path& path, float gain,
 class HojoTtsWorker {
  public:
   HojoTtsWorker(const apm_example::AppConfig& c,
-                std::function<void(std::vector<int16_t>)> playback,
-                PlaybackMixer* mixer = nullptr)
+                TtsPlayback playback,
+                PlaybackMixer* mixer = nullptr, NpuPartitionLock* npu1 = nullptr)
       : config_(c.hojo_tts),
         playback_(std::move(playback)),
         mixer_(mixer),
+        npu1_(npu1),
         jobs_(static_cast<std::size_t>(
             std::max(0, c.hojo_tts.queue_capacity))) {
     if (!config_.enabled) return;
@@ -1150,20 +1164,25 @@ class HojoTtsWorker {
       }
       PublishStatus();
     });
-    std::cerr << "[hojo] streaming text preparation queue is ready\n";
+    std::cerr << "[hojo] streaming synthesis queue is ready\n";
   }
 
   ~HojoTtsWorker() { Close(); }
 
   bool active() const { return active_; }
 
-  void Begin(const std::string& prefix) {
+  void Begin(const std::string& prefix, const ReplyTiming& timing = {}) {
     if (!active_) return;
+    reply_timing_ = timing;
     prefix_ = requested_prefix_ = prefix;
     raw_stream_.clear();
     head_.clear();
     head_done_ = false;
-    overloaded_ = notice_played_ = false;
+    overloaded_ = false;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      committed_.clear();
+    }
     chunks_ = NewChunks();
   }
 
@@ -1176,38 +1195,43 @@ class HojoTtsWorker {
 
   void Finish(const std::string& final_text, bool success) {
     if (!active_) return;
-    // Qwen's final decode is authoritative, including when it revises a
-    // streamed prefix or a worker emits only a final response.
-    if (!overloaded_ && (!success || final_text != raw_stream_)) {
-      ++generation_;
-      jobs_.Clear();
-      WaitPrepared();
-      Command("CLEAR");
-      prepared_.clear();
-      pending_ = 0;
-      prefix_ = requested_prefix_;
-      chunks_ = NewChunks();
-      head_.clear();
-      head_done_ = false;
-      if (success) Feed(final_text, true);
-    } else if (!overloaded_) {
-      Feed("", true);
-    }
-    WaitPrepared();
-    if (overloaded_) {
-      Command("CLEAR");
-      prepared_.clear();
-      pending_ = 0;
-      if (!notice_played_) PlayNotice(notice_voice_, true);
-    } else if (success) {
-      for (const auto& chunk : prepared_) {
-        SynthesizeChunk(chunk);
-        --pending_;
+    if (!overloaded_) {
+      if (success && final_text.rfind(raw_stream_, 0) == 0) {
+        Feed(final_text.substr(raw_stream_.size()), true);
+      } else {
+        std::vector<TextChunk> committed;
+        {
+          std::lock_guard<std::mutex> lock(state_mutex_);
+          DiscardPending();
+          committed = committed_;
+        }
+        if (success) {
+          prefix_ = requested_prefix_;
+          head_.clear();
+          head_done_ = false;
+          auto final_chunks = Split(final_text, true);
+          if (final_chunks.size() >= committed.size() &&
+              std::equal(committed.begin(), committed.end(), final_chunks.begin())) {
+            for (auto it = final_chunks.begin() + committed.size(); it != final_chunks.end(); ++it) {
+              if (!Enqueue(std::move(*it))) break;
+            }
+          } else {
+            std::cerr << "[hojo] final Qwen text revised a segment already queued for playback; "
+                         "discarded the rest of this reply\n";
+          }
+        }
       }
     }
-    Command("CLEAR");
-    prepared_.clear();
-    pending_ = 0;
+    // Keep the original FIFO Cell boundary and leave the server protocol
+    // entirely on the worker thread, including final cache cleanup.
+    auto done = std::make_shared<std::promise<void>>();
+    auto completion = done->get_future();
+    if (!jobs_.Push([this, done] {
+          Command("CLEAR");
+          done->set_value();
+        }))
+      throw std::runtime_error("Hojo synthesis queue closed");
+    completion.get();
   }
 
   void Close() {
@@ -1238,21 +1262,22 @@ class HojoTtsWorker {
                           config_.min_english_words, prefix_);
   }
 
-  std::size_t Backlog() const {
-    return pending_.load() + (mixer_ ? mixer_->PendingFrames() : 0);
-  }
-
   void PublishStatus() const {
     const fs::path path = fs::path(config_.output_dir) / "queue-status.json";
     const fs::path temporary = path.string() + ".tmp";
-    const auto text = pending_.load();
-    const auto audio = mixer_ ? mixer_->PendingFrames() : 0;
+    std::size_t text, audio, overflows;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      text = pending_;
+      audio = mixer_ ? mixer_->PendingFrames() : 0;
+      overflows = overflows_;
+    }
     {
       std::ofstream out(temporary);
       out << "{\"pending_frames\":" << text + audio
           << ",\"text_frames\":" << text << ",\"playback_frames\":" << audio
           << ",\"threshold\":" << config_.backlog_threshold
-          << ",\"overflows\":" << overflows_.load()
+          << ",\"overflows\":" << overflows
           << ",\"running\":" << (status_stopped_ ? "false" : "true")
           << ",\"updated_unix_ms\":"
           << std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1263,52 +1288,38 @@ class HojoTtsWorker {
     fs::rename(temporary, path, ec);
   }
 
-  bool PlayNotice(int voice, bool allow_synthesis) {
-    const bool chinese = voice >= 13;
-    const fs::path wav = fs::path(config_.notice_dir) /
-        (std::string(chinese ? "zh-" : "en-") + std::to_string(voice) + ".wav");
+  bool PlayNotice(const fs::path& wav) {
     std::vector<int16_t> samples;
     std::string error;
-    if (!LoadWavForPlayback(wav, config_.playback_gain, &samples, &error)) {
-      if (!allow_synthesis) return false;
-      // Only reached after Qwen has released the NPU. Cache missing notices
-      // so subsequent overloads can play immediately without inference.
-      std::error_code ec;
-      fs::create_directories(config_.notice_dir, ec);
-      const auto id = ++sequence_;
-      const std::string text = chinese ? "请慢点说，我跟不上了。" :
-          "Please speak more slowly, I can’t keep up.";
-      std::ostringstream request;
-      request << "SYNTH " << id << ' ' << config_.max_new_tokens << ' '
-              << std::quoted(AbsolutePath(wav.string()));
-      if (!Command("PREPARE " + std::to_string(id) + " " +
-                   std::to_string(voice) + " " + text) ||
-          !Command(request.str()) ||
-          !LoadWavForPlayback(wav, config_.playback_gain, &samples, &error)) {
-        std::cerr << "[hojo] cannot play slow-down notice: " << error << "\n";
-        return false;
-      }
-    }
-    if (playback_) playback_(std::move(samples));
+    if (!LoadWavForPlayback(wav, config_.playback_gain, &samples, &error)) return false;
+    if (playback_) playback_(std::move(samples), {});
     PublishLatestWav(wav);
-    notice_played_ = true;
+    std::cerr << "[hojo] slow-down notice queued: " << wav << "\n";
     return true;
   }
 
-  void Overflow(int voice) {
-    overloaded_ = true;
-    notice_voice_ = voice;
-    ++overflows_;
+  // Caller holds state_mutex_. Serialize the invalidation with playback publication.
+  void DiscardPending() {
     ++generation_;
     jobs_.Clear();
     pending_ = 0;
-    chunks_ = NewChunks();
-    if (mixer_) mixer_->ClearTts();
-    // PREPARE may be in flight on the CPU. Defer server CLEAR until the
-    // preparation barrier in Finish; generation checks suppress stale work.
-    PlayNotice(voice, false);
-    std::cerr << "[hojo] backlog exceeded " << config_.backlog_threshold
-              << "; discarded pending text/audio; notice voice=" << voice << "\n";
+  }
+
+  void QueueNotice(int voice) {
+    const bool chinese = voice >= 13;
+    const fs::path wav = fs::path(config_.notice_dir) /
+        (std::string(chinese ? "zh-" : "en-") + std::to_string(voice) + ".wav");
+    if (PlayNotice(wav)) return;
+    const auto id = ++sequence_;
+    jobs_.Push([this, id, voice, chinese, wav] {
+      std::error_code ec;
+      fs::create_directories(config_.notice_dir, ec);
+      const std::string text = chinese ? "请慢点说，我跟不上了。" :
+          "Please speak more slowly, I can’t keep up.";
+      NpuPartitionLock::Lease lease(npu1_);
+      if (!Prepare(id, voice, text) || !Command(SynthesisRequest(id, wav)) || !PlayNotice(wav))
+        std::cerr << "[hojo] cannot play slow-down notice: " << wav << "\n";
+    });
   }
 
   static bool ContainsChinese(const std::string& text) {
@@ -1428,12 +1439,18 @@ class HojoTtsWorker {
     return false;
   }
 
-  struct PreparedChunk { uint64_t id; int voice; };
+  struct TextChunk {
+    std::string text;
+    int voice;
+    bool operator==(const TextChunk& other) const {
+      return voice == other.voice && text == other.text;
+    }
+  };
 
-  void Feed(std::string delta, bool final) {
+  std::vector<TextChunk> Split(std::string delta, bool final) {
     if (!head_done_) {
       head_ += delta;
-      if (!final && head_.size() < 4) return;
+      if (!final && head_.size() < 4) return {};
       if (head_.rfind("[zh]", 0) == 0 || head_.rfind("[en]", 0) == 0) {
         if (prefix_.empty()) prefix_ = head_.substr(0, 4);
         head_.erase(0, 4);
@@ -1442,42 +1459,60 @@ class HojoTtsWorker {
       delta = std::move(head_);
       head_done_ = true;
     }
-    for (auto text : chunks_.Feed(delta, final)) {
+    std::vector<TextChunk> result;
+    for (auto& text : chunks_.Feed(delta, final)) {
       const bool chinese = prefix_ == "[zh]" ||
           (prefix_.empty() && ContainsChinese(text));
-      const PreparedChunk chunk{++sequence_, chinese ? config_.chinese_voice : config_.english_voice};
-      ++pending_;
-      if (config_.backlog_threshold > 0 &&
-          Backlog() > static_cast<std::size_t>(config_.backlog_threshold)) {
-        Overflow(chunk.voice);
-        break;
-      }
       std::replace(text.begin(), text.end(), '\r', ' ');
       std::replace(text.begin(), text.end(), '\n', ' ');
-      const auto generation = generation_.load();
-      jobs_.Push([this, chunk, generation, text = std::move(text)] {
-        if (generation != generation_.load()) return;
-        const bool success = Command("PREPARE " + std::to_string(chunk.id) + " " +
-                                     std::to_string(chunk.voice) + " " + text);
-        if (generation != generation_.load()) return;
-        if (success)
-          prepared_.push_back(chunk);
-        else {
-          // Overflow may reset the count after the generation check above.
-          auto pending = pending_.load();
-          while (pending && !pending_.compare_exchange_weak(pending, pending - 1)) {}
-          std::cerr << "[hojo] preparation failed: chunk=" << chunk.id << "\n";
-        }
-      });
+      result.push_back({std::move(text), chinese ? config_.chinese_voice : config_.english_voice});
+    }
+    return result;
+  }
+
+  void Feed(std::string delta, bool final) {
+    for (auto& chunk : Split(std::move(delta), final)) {
+      if (!Enqueue(std::move(chunk))) break;
     }
   }
 
-  void WaitPrepared() {
-    auto done = std::make_shared<std::promise<void>>();
-    auto completion = done->get_future();
-    if (!jobs_.Push([done] { done->set_value(); }))
-      throw std::runtime_error("Hojo preparation queue closed");
-    completion.get();
+  bool Enqueue(TextChunk chunk) {
+    uint64_t generation;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      const auto backlog = ++pending_ + (mixer_ ? mixer_->PendingFrames() : 0);
+      if (config_.backlog_threshold > 0 &&
+          backlog > static_cast<std::size_t>(config_.backlog_threshold)) {
+        overloaded_ = true;
+        ++overflows_;
+        DiscardPending();
+        if (mixer_) mixer_->ClearTts();
+        std::cerr << "[hojo] backlog exceeded " << config_.backlog_threshold
+                  << "; discarded pending text/audio; notice voice=" << chunk.voice << "\n";
+        QueueNotice(chunk.voice);
+        return false;
+      }
+      generation = generation_;
+    }
+    return jobs_.Push([this, id = ++sequence_, chunk = std::move(chunk), generation, timing = reply_timing_] {
+      SynthesizeChunk(id, chunk, generation, timing);
+    });
+  }
+
+  bool Prepare(uint64_t id, int voice, const std::string& text) {
+    return Command("PREPARE " + std::to_string(id) + " " + std::to_string(voice) + " " + text);
+  }
+
+  std::string SynthesisRequest(uint64_t id, const fs::path& wav) const {
+    std::ostringstream request;
+    request << "SYNTH " << id << ' ' << config_.max_new_tokens
+            << ' ' << std::quoted(AbsolutePath(wav.string()));
+    return request.str();
+  }
+
+  bool Current(uint64_t generation) const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return generation == generation_;
   }
 
   static bool WriteAllFd(int fd, const void* data, std::size_t size) {
@@ -1492,41 +1527,59 @@ class HojoTtsWorker {
   }
 
   void Loop() {
-    std::function<void()> prepare;
-    while (jobs_.Pop(&prepare)) {
-      try { prepare(); }
+    std::function<void()> job;
+    while (jobs_.Pop(&job)) {
+      try { job(); }
       catch (const std::exception& error) {
-        std::cerr << "[hojo] preparation: " << error.what() << "\n";
+        std::cerr << "[hojo] synthesis queue: " << error.what() << "\n";
       }
     }
   }
 
-  void SynthesizeChunk(const PreparedChunk& chunk) {
+  void SynthesizeChunk(uint64_t id, const TextChunk& chunk, uint64_t generation, const ReplyTiming& timing) {
+    if (!Current(generation)) return;
     const fs::path wav = fs::path(config_.output_dir) /
-        (TimeStamp(WallClock::now()) + "-" + std::to_string(chunk.id) + ".wav");
+        (TimeStamp(WallClock::now()) + "-" + std::to_string(id) + ".wav");
+    std::vector<int16_t> samples;
+    bool ready = false;
     try {
-      std::ostringstream request;
-      request << "SYNTH " << chunk.id << ' ' << config_.max_new_tokens
-              << ' ' << std::quoted(AbsolutePath(wav.string()));
-      if (!Command(request.str())) {
-        std::cerr << "[hojo] synthesis failed: " << wav << "\n";
-      } else {
-        std::vector<int16_t> playback;
+      if (timing && !timing->tts_begin) timing->tts_begin = playback_latency::NowNs();
+      if (!Prepare(id, chunk.voice, chunk.text)) {
+        std::cerr << "[hojo] preparation failed: chunk=" << id << "\n";
+      } else if (Synthesize(id, wav, generation)) {
         std::string error;
-        if (!LoadWavForPlayback(wav, config_.playback_gain, &playback, &error)) {
-          std::cerr << "[hojo] cannot load output WAV: " << error << "\n";
-        } else {
-          // Deliver this chunk before spending any time on the next chunk.
-          if (playback_) playback_(std::move(playback));
-          PublishLatestWav(wav);
-          std::cerr << "[hojo] chunk=" << chunk.id << " voice=" << chunk.voice
-                    << " queued for playback: " << wav << "\n";
-        }
+        ready = LoadWavForPlayback(wav, config_.playback_gain, &samples, &error);
+        if (!ready) std::cerr << "[hojo] cannot load output WAV: " << error << "\n";
+      } else if (Current(generation)) {
+        std::cerr << "[hojo] synthesis failed: " << wav << "\n";
       }
     } catch (const std::exception& error) {
       std::cerr << "[hojo] " << error.what() << "\n";
     }
-    RemoveUnlessKept(wav);
+    bool keep = false;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      if (generation == generation_) {
+        --pending_;
+        if (ready) {
+          if (timing && !timing->first_pcm) timing->first_pcm = playback_latency::NowNs();
+          if (playback_) playback_(std::move(samples), timing);
+          committed_.push_back(chunk);
+          PublishLatestWav(wav);
+          keep = config_.keep_wav;
+          std::cerr << "[hojo] chunk=" << id << " voice=" << chunk.voice
+                    << " queued for playback: " << wav << "\n";
+        }
+      }
+    }
+    if (!keep) RemoveWav(wav);
+  }
+
+  bool Synthesize(uint64_t id, const fs::path& wav, uint64_t generation) {
+    NpuPartitionLock::Lease lease(npu1_);
+    if (!Current(generation)) return false;
+    std::cerr << "[hojo] synthesis started: chunk=" << id << "\n";
+    return Command(SynthesisRequest(id, wav));
   }
 
   void PublishLatestWav(const fs::path& wav) const {
@@ -1563,8 +1616,7 @@ class HojoTtsWorker {
     }
   }
 
-  void RemoveUnlessKept(const fs::path& wav) const {
-    if (config_.keep_wav) return;
+  void RemoveWav(const fs::path& wav) const {
     std::error_code ec;
     fs::remove(wav, ec);
     if (ec) std::cerr << "[hojo] cannot remove temporary WAV: "
@@ -1572,17 +1624,19 @@ class HojoTtsWorker {
   }
 
   apm_example::AppConfig::HojoTts config_;
-  std::function<void(std::vector<int16_t>)> playback_;
+  TtsPlayback playback_;
+  ReplyTiming reply_timing_;
   PlaybackMixer* mixer_ = nullptr;
-  std::atomic<std::size_t> pending_{0}, overflows_{0};
-  std::atomic<uint64_t> generation_{0};
+  NpuPartitionLock* npu1_;
+  mutable std::mutex state_mutex_;
+  std::size_t pending_ = 0, overflows_ = 0;
+  uint64_t generation_ = 0;
   BlockingQueue<std::function<void()>> jobs_;
-  std::vector<PreparedChunk> prepared_;
+  std::vector<TextChunk> committed_;
   HojoTextChunks chunks_;
   std::string prefix_, requested_prefix_, raw_stream_, head_;
   bool head_done_ = false;
-  bool overloaded_ = false, notice_played_ = false;
-  int notice_voice_ = 9;
+  bool overloaded_ = false;
   std::thread thread_;
   std::thread status_thread_;
   std::mutex status_mutex_;
@@ -1597,19 +1651,31 @@ class HojoTtsWorker {
   bool closed_ = false;
 };
 
+#include "m5/tts_worker.h"
+
 class ResultWorker {
  public:
   ResultWorker(const apm_example::AppConfig& c,
-               Npu2CellArbiter* npu2_arbiter,
-               std::function<void(std::vector<int16_t>)> playback,
-               PlaybackMixer* mixer = nullptr)
+               NpuPartitionLock* npu2_arbiter,
+               TtsPlayback playback,
+               PlaybackMixer* mixer = nullptr, NpuPartitionLock* npu1_arbiter = nullptr)
       : c_(c), npu2_arbiter_(npu2_arbiter),
-        hojo_(c, std::move(playback), mixer),
+        hojo_(c, playback, mixer, npu1_arbiter),
+        streaming_tts_(c.m5_tts, std::move(playback)),
         asr_(c),
         llm_(c,
-             [this](const std::string& prefix) { hojo_.Begin(prefix); },
-             [this](const std::string& token) { hojo_.Token(token); },
-             [this](const std::string& text, bool success) { hojo_.Finish(text, success); }),
+             [this](const std::string& prefix, const ReplyTiming& timing) {
+               streaming_tts_.Begin(prefix, timing);
+               hojo_.Begin(prefix, timing);
+             },
+             [this](const std::string& token) {
+               streaming_tts_.Token(token);
+               hojo_.Token(token);
+             },
+             [this](const std::string& text, bool success, Clock::time_point finished) {
+               streaming_tts_.Finish(text, success, finished);
+               hojo_.Finish(text, success);
+             }, npu2_arbiter),
         jobs_(static_cast<std::size_t>(std::max(0, c.llm.queue_capacity))) {
     fs::create_directories(c_.output.temp_dir);
     fs::create_directories(c_.output.mp3_dir);
@@ -1647,10 +1713,16 @@ class ResultWorker {
     }
     if (c_.asr.enabled && c_.llm.enabled && c_.hojo_tts.enabled)
       std::cerr << "[pipeline] ASR -> Qwen3 -> Hojo TTS chain is ready (FIFO Cells, chunk playback)\n";
+    if (c_.asr.enabled && c_.llm.enabled && c_.m5_tts.enabled)
+      std::cerr << "[pipeline] ASR -> Qwen3 -> M5-TTS chain is ready (streaming PCM)\n";
     thread_ = std::thread([this] { Loop(); });
   }
   ~ResultWorker() { Close(); }
-  void Submit(Segment s) { jobs_.Push(std::move(s)); }
+  void Submit(Segment s) {
+    s.timing.segment_id = ++segment_id_;
+    s.timing.vad_submit = playback_latency::NowNs();
+    jobs_.Push(std::move(s));
+  }
   void Close(bool /*abort*/ = false) {
     if (closed_) return;
     closed_ = true;
@@ -1661,6 +1733,7 @@ class ResultWorker {
     // SenseVoice allocation as a Qwen leak during teardown.
     asr_.Close();
     llm_.Close();
+    streaming_tts_.Close();
     hojo_.Close();
   }
  private:
@@ -1680,10 +1753,10 @@ class ResultWorker {
       fs::create_directories(fs::path(c_.output.text_file).parent_path());
       std::ofstream txt(c_.output.text_file, std::ios::app);
       if (s.parts.empty()) {
-        auto cell = npu2_arbiter_->Acquire();
-        const std::string text = asr_.Transcribe(wav);
+        auto timing = s.timing;
+        const std::string text = Transcribe(wav, timing);
         txt << "[" << TimeStamp(s.wall_start) << " --> " << TimeStamp(s.wall_end) << "] " << text << "\n";
-        llm_.ProcessAsrResult(text);
+        llm_.ProcessAsrResult(text, timing);
       } else {
         // CampPlus parts are ASR-only slices.  The original VAD WAV below is
         // still the sole input to MP3 encoding, so speaker labeling cannot
@@ -1697,11 +1770,11 @@ class ResultWorker {
           const auto part_start = s.wall_start + std::chrono::milliseconds(static_cast<int64_t>(begin) * 1000 / kRateOut);
           const fs::path part_wav = fs::path(c_.output.temp_dir) / (stamp + "." + std::to_string(i) + ".wav");
           if (!WriteWav(part_wav, pcm, kRateOut)) continue;
-          auto cell = npu2_arbiter_->Acquire();
-          const std::string text = asr_.Transcribe(part_wav);
+          auto timing = s.timing;
+          const std::string text = Transcribe(part_wav, timing);
           txt << part.speaker_id << "@" << SpeakerTimeStamp(part_start)
               << " " << text << "\n";
-          llm_.ProcessAsrResult(text);
+          llm_.ProcessAsrResult(text, timing);
           RemoveWav(part_wav);
         }
       }
@@ -1730,6 +1803,13 @@ class ResultWorker {
       }
     }
   }
+  std::string Transcribe(const fs::path& wav, playback_latency::Timing& timing) {
+    auto lease = npu2_arbiter_->Acquire();
+    timing.asr_begin = playback_latency::NowNs();
+    auto result = asr_.Transcribe(wav);
+    timing.asr_end = playback_latency::NowNs();
+    return result;
+  }
   static void RemoveWav(const fs::path& wav) {
     std::error_code ec;
     if (fs::remove(wav, ec)) {
@@ -1741,8 +1821,9 @@ class ResultWorker {
   }
   enum class EncoderKind { kNone, kLame, kFfmpeg };
   apm_example::AppConfig c_;
-  Npu2CellArbiter* npu2_arbiter_;
+  NpuPartitionLock* npu2_arbiter_;
   HojoTtsWorker hojo_;
+  StreamingTtsWorker streaming_tts_;
   SenseVoiceRunner asr_;
   LlmWorker llm_;
   BlockingQueue<Segment> jobs_;
@@ -1750,31 +1831,109 @@ class ResultWorker {
   std::string encoder_;
   EncoderKind encoder_kind_ = EncoderKind::kNone;
   bool closed_ = false;
+  uint64_t segment_id_ = 0;
 };
 
-struct Child { pid_t pid = -1; int in = -1, out = -1; };
+struct Child { pid_t pid = -1; int in = -1, out = -1, latency = -1; };
 
 bool ReadAll(int fd, void* data, size_t n) { char* p = static_cast<char*>(data); while (n && !g_stop.load()) { const ssize_t r = read(fd, p, n); if (r <= 0) return false; p += r; n -= r; } return n == 0; }
 bool WriteAll(int fd, const void* data, size_t n) { const char* p = static_cast<const char*>(data); while (n && !g_stop.load()) { const ssize_t w = write(fd, p, n); if (w <= 0) return false; p += w; n -= w; } return n == 0; }
 
-Child StartApm(const apm_example::AppConfig& c, const std::string& config_path) {
-  int in[2], out[2]; if (pipe(in) || pipe(out)) throw std::runtime_error("pipe failed"); Child child; child.pid = fork(); if (child.pid == 0) { dup2(in[0], STDIN_FILENO); dup2(out[1], STDOUT_FILENO); close(in[1]); close(out[0]); if (c.fastenhance.monitor_enabled || c.hojo_tts.enabled) execl(c.runtime.apm_binary.c_str(), c.runtime.apm_binary.c_str(), "--stdout", "--monitor-stdin", config_path.c_str(), static_cast<char*>(nullptr)); else execl(c.runtime.apm_binary.c_str(), c.runtime.apm_binary.c_str(), "--stdout", config_path.c_str(), static_cast<char*>(nullptr)); _exit(127); } close(in[0]); close(out[1]); child.in = in[1]; child.out = out[0]; if (child.pid < 0) throw std::runtime_error("fork failed"); return child;
+bool UsesPlayback(const apm_example::AppConfig& config) {
+  return config.runtime.playback_enabled &&
+      (config.fastenhance.monitor_enabled || config.EnabledTtsCount());
 }
 
-int StopChild(Child* child) { int status = 0; if (child->in >= 0) { close(child->in); child->in = -1; } if (child->out >= 0) { close(child->out); child->out = -1; } if (child->pid > 0) { kill(child->pid, SIGTERM); if (waitpid(child->pid, &status, 0) < 0) status = -1; child->pid = -1; } return status; }
+Child StartApm(const apm_example::AppConfig& c, const std::string& config_path) {
+  int in[2], out[2];
+  if (pipe2(in, O_CLOEXEC) != 0) throw std::runtime_error("APM input pipe failed");
+  if (pipe2(out, O_CLOEXEC) != 0) {
+    close(in[0]);
+    close(in[1]);
+    throw std::runtime_error("APM output pipe failed");
+  }
+  const bool playback = UsesPlayback(c);
+  if (playback) {
+    // A single pipe page holds about 43 ms of mono PCM at 48 kHz.
+    (void)fcntl(in[1], F_SETPIPE_SZ, 4096);
+  }
+  int latency[2] = {-1, -1};
+  std::string latency_env;
+  std::vector<char*> child_env;
+  if (playback && c.EnabledTtsCount()) {
+    if (pipe2(latency, O_CLOEXEC | O_NONBLOCK) == 0) {
+      latency_env = std::string(playback_latency::kFdEnv) + '=';
+      for (char** env = environ; *env; ++env)
+        if (std::strncmp(*env, latency_env.c_str(), latency_env.size()) != 0) child_env.push_back(*env);
+      latency_env += std::to_string(latency[0]);
+      child_env.push_back(latency_env.data());
+      child_env.push_back(nullptr);
+    } else {
+      std::cerr << "[latency] cannot create ALSA timing pipe\n";
+    }
+  }
+  Child child;
+  child.pid = fork();
+  if (child.pid == 0) {
+    if (dup2(in[0], STDIN_FILENO) < 0 || dup2(out[1], STDOUT_FILENO) < 0)
+      _exit(126);
+    if (latency[0] >= 0 && fcntl(latency[0], F_SETFD, 0) == 0) {
+      const char* args[] = {c.runtime.apm_binary.c_str(), "--stdout", "--monitor-stdin",
+                           config_path.c_str(), nullptr};
+      execve(args[0], const_cast<char* const*>(args), child_env.data());
+      _exit(127);
+    }
+    if (playback)
+      execl(c.runtime.apm_binary.c_str(), c.runtime.apm_binary.c_str(),
+            "--stdout", "--monitor-stdin", config_path.c_str(), static_cast<char*>(nullptr));
+    else
+      execl(c.runtime.apm_binary.c_str(), c.runtime.apm_binary.c_str(),
+            "--stdout", config_path.c_str(), static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  close(in[0]);
+  close(out[1]);
+  if (latency[0] >= 0) close(latency[0]);
+  if (child.pid < 0) {
+    close(in[1]);
+    close(out[0]);
+    if (latency[1] >= 0) close(latency[1]);
+    throw std::runtime_error("APM fork failed");
+  }
+  child.in = in[1];
+  child.out = out[0];
+  child.latency = latency[1];
+  return child;
+}
+
+int StopChild(Child* child) {
+  for (int* fd : {&child->in, &child->out}) {
+    if (*fd >= 0) close(*fd);
+    *fd = -1;
+  }
+  int status = 0;
+  if (child->pid > 0) {
+    kill(child->pid, SIGTERM);
+    if (waitpid(child->pid, &status, 0) < 0) status = -1;
+    child->pid = -1;
+  }
+  return status;
+}
 
 class Pipeline {
  public:
   Pipeline(apm_example::AppConfig c, std::string config_path)
       : config_(std::move(c)), config_path_(std::move(config_path)),
-        arbiter_(), npu2_arbiter_(config_.llm.npu_lock_file),
+        npu1_arbiter_(config_.LittleLock()),
+        npu2_arbiter_(config_.llm.npu_lock_file),
         playback_mixer_(),
         results_(config_, &npu2_arbiter_,
-                 [this](std::vector<int16_t> samples) {
-                   playback_mixer_.AppendTts(std::move(samples));
-                 }, &playback_mixer_),
-        enhancer_(config_, &arbiter_), vad_(config_, &arbiter_),
-        accumulator_(config_, &arbiter_,
+                 UsesPlayback(config_) ? TtsPlayback(
+                     [this](std::vector<int16_t> samples, const ReplyTiming& timing) {
+                       playback_mixer_.AppendTts(std::move(samples), timing);
+                     }) : TtsPlayback{}, &playback_mixer_, &npu1_arbiter_),
+        enhancer_(config_), vad_(config_),
+        accumulator_(config_, &npu1_arbiter_,
                      [this](Segment s) { results_.Submit(std::move(s)); }),
         vad_jobs_(std::max<size_t>(
             4, config_.vad.input_buffer_ms / std::max(1, config_.vad.hop_ms))),
@@ -1784,9 +1943,7 @@ class Pipeline {
       const fs::path output(config_.kws.output_file);
       if (!output.parent_path().empty()) fs::create_directories(output.parent_path());
       std::ofstream(output, std::ios::trunc);
-      kws_runtime_ = std::make_unique<kws::Runtime>(
-          config_.kws, [this] { arbiter_.KwsLock(); },
-          [this] { arbiter_.Unlock(); });
+      kws_runtime_ = std::make_unique<kws::Runtime>(config_.kws);
       kws_jobs_ = std::make_unique<BlockingQueue<std::vector<int16_t>>>(
           std::max<size_t>(1, config_.kws.input_buffer_ms / 10));
       kws_thread_ = std::thread([this] { KwsLoop(); });
@@ -1794,11 +1951,45 @@ class Pipeline {
 #else
     if (config_.kws.enabled)
       throw std::runtime_error(
-          "KWS is enabled but audio-pipeline was built without AX650 SDK");
+          "KWS is enabled but audio-pipeline was built without ONNX Runtime");
 #endif
     vad_thread_ = std::thread([this] { VadLoop(); });
   }
-  void Run() { child_ = StartApm(config_, config_path_); std::thread monitor; if (config_.fastenhance.monitor_enabled || config_.hojo_tts.enabled) monitor = std::thread([this] { MonitorLoop(); }); std::vector<int16_t> raw(kRateIn / 100); while (!g_stop.load() && ReadAll(child_.out, raw.data(), raw.size() * sizeof(int16_t))) Process(raw); monitor_queue_.Close(); const int child_status = StopChild(&child_); if (monitor.joinable()) monitor.join(); const bool interrupted = g_stop.load(); Close(interrupted); if (!interrupted && (child_status == -1 || !WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0)) throw std::runtime_error("APM input process exited with an error"); }
+  void Run() {
+    child_ = StartApm(config_, config_path_);
+    std::thread monitor;
+    if (UsesPlayback(config_))
+      monitor = std::thread([this, fd = child_.in, latency_fd = child_.latency] {
+        MonitorLoop(fd, latency_fd);
+        if (latency_fd >= 0) close(latency_fd);
+      });
+    try {
+      std::vector<int16_t> raw(kRateIn / 100);
+      while (!g_stop.load() && ReadAll(child_.out, raw.data(), raw.size() * sizeof(int16_t)))
+        Process(raw);
+      Close(g_stop.load());
+    } catch (...) {
+      monitor_queue_.Close();
+      StopChild(&child_);
+      if (monitor.joinable()) monitor.join();
+      throw;
+    }
+    monitor_queue_.Close();
+    if (g_stop.load()) {
+      StopChild(&child_);
+      if (monitor.joinable()) monitor.join();
+      return;
+    }
+    if (monitor.joinable()) monitor.join();
+    close(child_.in);
+    close(child_.out);
+    int status = 0;
+    pid_t waited;
+    do { waited = waitpid(child_.pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    child_ = {};
+    if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+      throw std::runtime_error("APM input process exited with an error");
+  }
   void Close(bool abort = false) {
     if (closed_) return;
     closed_ = true;
@@ -1855,10 +2046,12 @@ class Pipeline {
       enhance_remainder_.erase(
           enhance_remainder_.begin(), enhance_remainder_.begin() + kEnhanceHop);
       auto output = enhancer_.Process(hop);
-      std::vector<int16_t> rendered(output.begin(), output.end());
-      if (!monitor_queue_.TryPush(rendered)) {
-        monitor_queue_.TryDropOldest();
-        monitor_queue_.TryPush(std::move(rendered));
+      if (config_.fastenhance.monitor_enabled && config_.runtime.playback_enabled) {
+        std::vector<int16_t> rendered(output.begin(), output.end());
+        if (!monitor_queue_.TryPush(rendered)) {
+          monitor_queue_.TryDropOldest();
+          monitor_queue_.TryPush(std::move(rendered));
+        }
       }
       std::vector<int16_t> enhanced(output.begin(), output.end());
       auto down = decimator_.Process(enhanced);
@@ -1908,10 +2101,44 @@ class Pipeline {
   }
 #endif
   void VadLoop() { std::vector<int16_t> hop; while (vad_jobs_.Pop(&hop)) { bool voiced = true; try { voiced = vad_.Process(hop); } catch (const std::exception& e) { std::cerr << "[ten-vad] " << e.what() << "\n"; } accumulator_.Push(hop, voiced); } }
-  void MonitorLoop() { std::vector<int16_t> hop; while (!g_stop.load() && monitor_queue_.Pop(&hop)) { playback_mixer_.Mix(&hop, config_.fastenhance.monitor_enabled); if (!WriteAll(child_.in, hop.data(), hop.size() * sizeof(int16_t))) break; } }
+  void MonitorLoop(int fd, int latency_fd) {
+    constexpr auto period = std::chrono::nanoseconds(kEnhanceHop * 1000000000LL / kRateIn);
+    auto next_hop = Clock::now();
+    std::vector<int16_t> hop;
+    std::vector<playback_latency::Marker> marks;
+    uint64_t sent_frames = 0;
+    while (!g_stop.load()) {
+      // Pace playback independently of the capture hops. After a late tick,
+      // resume at the current time instead of queuing a burst of old ticks.
+      std::this_thread::sleep_until(next_hop);
+      const auto now = Clock::now();
+      if (now - next_hop >= period) next_hop = now;
+      next_hop += period;
+      bool drained = false;
+      if (!monitor_queue_.TryPop(&hop, &drained)) {
+        if (drained && playback_mixer_.PendingFrames() == 0) break;
+        hop.assign(kEnhanceHop, 0);
+      }
+      marks.clear();
+      playback_mixer_.Mix(&hop, config_.fastenhance.monitor_enabled, latency_fd >= 0 ? &marks : nullptr);
+      for (auto& mark : marks) {
+        mark.offset += sent_frames;
+        mark.timing.monitor_send = playback_latency::NowNs();
+        ssize_t n;
+        do { n = write(latency_fd, &mark, sizeof(mark)); } while (n < 0 && errno == EINTR);
+        if (n != sizeof(mark)) std::cerr << "[latency] dropped playback marker reply=" << mark.timing.reply_id << '\n';
+      }
+      if (!WriteAll(fd, hop.data(), hop.size() * sizeof(int16_t))) break;
+      sent_frames += hop.size();
+    }
+  }
   bool BatchInput() const { return config_.runtime.input == "file" && config_.runtime.file_input_mode == "batch"; }
-  static size_t monitor_queue_capacity(const apm_example::AppConfig& c) { return std::max<size_t>(2, static_cast<size_t>(c.buffers.application_buffer_ms) * kRateIn / 1000 / kEnhanceHop); }
-  apm_example::AppConfig config_; std::string config_path_; NpuArbiter arbiter_; Npu2CellArbiter npu2_arbiter_; PlaybackMixer playback_mixer_; ResultWorker results_; FastEnhance enhancer_; TenVad vad_; Decimator decimator_; Accumulator accumulator_; BlockingQueue<std::vector<int16_t>> vad_jobs_; BlockingQueue<std::vector<int16_t>> monitor_queue_; std::thread vad_thread_;
+  static size_t monitor_queue_capacity(const apm_example::AppConfig& c) {
+    constexpr int kMonitorBufferMs = 40;
+    const auto ms = std::min(c.buffers.application_buffer_ms, kMonitorBufferMs);
+    return std::max<size_t>(2, static_cast<size_t>(ms) * kRateIn / 1000 / kEnhanceHop);
+  }
+  apm_example::AppConfig config_; std::string config_path_; NpuPartitionLock npu1_arbiter_, npu2_arbiter_; PlaybackMixer playback_mixer_; ResultWorker results_; FastEnhance enhancer_; TenVad vad_; Decimator decimator_; Accumulator accumulator_; BlockingQueue<std::vector<int16_t>> vad_jobs_; BlockingQueue<std::vector<int16_t>> monitor_queue_; std::thread vad_thread_;
 #ifdef KWS_AVAILABLE
   std::unique_ptr<kws::Runtime> kws_runtime_;
   std::unique_ptr<BlockingQueue<std::vector<int16_t>>> kws_jobs_;

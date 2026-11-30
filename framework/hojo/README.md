@@ -17,16 +17,15 @@ embedding 并缓存在内存中，不调用 NPU；`SYNTH` 消费对应的缓存�
 主管线和 runner 应一起重新构建部署，旧 runner 不支持 `PREPARE_V1` 时启动会报错。
 
 调度以一个 ASR 切片为一个 Cell；开启说话人切分时，每个说话人子切片分别构成 Cell。
-同一 Cell 从 ASR 开始到所有 TTS 分段送入播放队列始终持有 NPU2 跨进程锁，
-下一 Cell 不能提前执行 ASR。已经送出的音频由 ALSA 独立播放，不必等待播放完毕才
-释放 Cell。采集、NPU1 降噪和 VAD 使用各自线程。
+SenseVoice 和 Qwen 分别在推理时持有 NPU2 跨进程锁。Hojo 合成时持有与 CAMPPlus
+共用的 NPU1 锁，可与 Qwen 同时推理。当前 Cell 的合成段按顺序加入
+播放队列，ALSA 独立播放。采集、CPU 降噪和 VAD 使用各自线程。
 
 ```text
-Cell n: ASR → Qwen token 输出 → Hojo 分段推理 → 全部分段送入播放队列
-                    └─ CPU: 标点切分 → PREPARE（与 Qwen 并行）
-                              SYNTH 段 1 → 24→48 kHz → 播放队列
-                              SYNTH 段 2 → 24→48 kHz → 播放队列
-Cell n+1: ASR → ...
+NPU2   ASR → Qwen 持续输出 token ........................ → 回复结束
+CPU                 标点子帧 1       标点子帧 2             提交尾段
+NPU1                 PREPARE → SYNTH 1 → PREPARE → SYNTH 2 → 合成尾段
+ALSA                                 播放段 1            播放段 2
 ```
 
 当前导出模型的运行接口需要 LM 完成后取得全部音频 token/hidden states，再运行
@@ -38,21 +37,21 @@ Cell n+1: ASR → ...
 每段 WAV 生成后立即转换并送入播放队列，再合成下一段。
 这属于分段流式播放，不保证段间无停顿或连续韵律。
 
-Qwen 输出期间，独立准备线程接收完整文本段并发送 `PREPARE`。Qwen 结束后才执行
-NPU 上的 Hojo 推理。`llm.stream_tokens` 只控制日志；启用 TTS 后仍会请求 token 帧。
-最终响应与流式文本不一致时，丢弃预准备结果，按最终文本重新准备，避免重复/错误
-播报。Qwen 失败则丢弃当前回复；`<think>...</think>` 内容不进入合成。
+Qwen 输出期间，每个满足条件的子帧都进入合成队列，由同一线程依次发送 `PREPARE` 和
+`SYNTH`。`llm.stream_tokens` 只控制日志，启用 TTS 后始终接收 token 帧。
+回复结束时提交缓冲尾段。最终响应修订文本时，作废尚未送播的合成任务，并按已送播的子帧核对
+最终文本。前缀一致时接着合成后续内容，修订涉及已送播子帧时结束本轮播报。Qwen 失败时
+丢弃待合成任务，`<think>...</think>` 内容会在切分时过滤。
 
-`llm.queue_capacity` 现在控制待处理输入切片的 Cell FIFO；
-`hojo_tts.queue_capacity` 控制 CPU 文本准备队列，均以 `0` 表示无界。
+`llm.queue_capacity` 控制待处理输入切片的 Cell FIFO。
+`hojo_tts.queue_capacity` 控制 Hojo 合成提交队列，均以 `0` 表示无界。
 非零容量达到上限时会产生背压。`keep_wav` 对每个分段生效，`latest-*.wav` 指向
 最新成功生成的分段，便于现有运行页面试听。
 
 `hojo_tts.backlog_threshold` 是独立的积压保护阈值，默认 8，`0` 关闭保护。
 统计包含当前待合成/正在合成的子帧和播放队列中尚未播放完的子帧。严格超过阈值时，
-清空准备队列和待播放音频，取消当前回复的剩余子帧，播放所选语言/音色的慢说提示。
-下一条 LLM 回复恢复正常处理。准备线程中已开始的请求通过代次检查失效，
-Qwen 结束后统一清理 runner 缓存，保持 NPU2 推理串行。
+清空合成队列和待播放音频，取消当前回复的剩余子帧，播放所选语言和音色的慢说提示。
+合成中的 WAV 完成后会被丢弃。下一条 LLM 回复恢复正常处理，runner 缓存按轮清理。
 `output_dir/queue-status.json` 每 200 ms 原子更新，运行页面显示积压数、阈值和超限次数。
 
 在开发板上预制全部 15 个音色的提示音：
@@ -65,8 +64,8 @@ Qwen 结束后统一清理 runner 缓存，保持 NPU2 推理串行。
 
 英文音色 `0–12` 生成 “Please speak more slowly, I can’t keep up.”，
 中文音色 `13–14` 生成“请慢点说，我跟不上了。”，保存在 `notice_dir/en-<voice>.wav`
-和 `notice_dir/zh-<voice>.wav`。生成工具复用 NPU2 锁，已存在的有效 WAV 默认跳过。
-缓存缺失时，主管线会在 Qwen 完成后合成并缓存提示音；缓存齐全时超限立即插入播放。
+和 `notice_dir/zh-<voice>.wav`。生成工具复用 Hojo 的 NPU1 锁，已存在的有效 WAV 默认跳过。
+缓存齐全时超限立即插入播放。缓存缺失时，Hojo 处理完当前在途推理后生成并缓存提示音。
 
 开发机回归测试（使用真实调度/管道协议和模拟模型，不需要 AX8850）：
 

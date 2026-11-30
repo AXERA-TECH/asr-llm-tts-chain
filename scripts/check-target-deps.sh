@@ -5,19 +5,22 @@ SDK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 errors=0
 runtime_files=(
     driver/apm/lib/libwebrtc-audio-processing-2.so.1
-    driver/vad/lib/libten_vad.so
     driver/asr/sensevoice/lib/libax_asr_api.so
     build/run-alsa-apm
     build/audio-pipeline
     build/libfastenhance.so
+    build/libten-vad-cpu.so
+    build/libonnxruntime.so.1
     build/qwen3-worker
     build/hojo-tts-resident
+    build/m5-tts-worker
     config/sdk-config.yaml
     config/default-config.yaml
     framework/configui/runtime-ui.py
-    models-for-asr-chain/ns/fastenhance/fastenhance_48k.axmodel
-    models-for-asr-chain/vad/ten-vad/ten-vad.axmodel
-    models-for-asr-chain/kws/artifacts/ax650/kws_75k_npu1.axmodel
+    driver/tts/m5/npu1-model-manifest.txt
+    driver/cpu/models/fastenhance_48k.onnx
+    driver/cpu/models/ten-vad.onnx
+    driver/cpu/models/kws_75k_streaming.onnx
     models-for-asr-chain/kws/artifacts/ax650/frontend.bin
     models-for-asr-chain/kws/artifacts/ax650/labels.txt
     models-for-asr-chain/campplus/campplus.axmodel
@@ -26,28 +29,22 @@ runtime_files=(
     models-for-asr-chain/llm/qwen3-1.7b/qwen3_tokenizer.txt
     models-for-asr-chain/llm/qwen3-1.7b/model.embed_tokens.weight.bfloat16.bin
     models-for-asr-chain/llm/qwen3-1.7b/qwen3_post.axmodel
-    models-for-asr-chain/tts/hojo/models/tokenizer.json
-    models-for-asr-chain/tts/hojo/models/tokenizer_config.json
-    models-for-asr-chain/tts/hojo/models/fine_local.axmodel
-    models-for-asr-chain/tts/hojo/models/decoder_sq.axmodel
-    models-for-asr-chain/tts/hojo/models/speaker_embeds.bin
-    models-for-asr-chain/tts/hojo/models/speaker_vecs.bin
-    models-for-asr-chain/tts/hojo/models/id2code.bin
-    models-for-asr-chain/tts/hojo/models/lm_s8/embed_tokens.bin
-    models-for-asr-chain/tts/hojo/models/lm_s8/post_config.json
-    models-for-asr-chain/tts/hojo/models/lm_s8/tokenizer.txt
-    models-for-asr-chain/tts/hojo/models/lm_s8/qwen3_post.axmodel
     models-for-asr-chain/asr/sensevoice/sensevoice.axmodel
     models-for-asr-chain/asr/sensevoice/tokens.txt
     models-for-asr-chain/asr/sensevoice/am.mvn
     models-for-asr-chain/asr/sensevoice/chn_jpn_yue_eng_ko_spectok.bpe.model
 )
+mapfile -t wetext_files < "${SDK_DIR}/driver/tts/m5/wetext-runtime-files.txt"
+runtime_files+=("${wetext_files[@]}")
+mapfile -t hojo_files < "${SDK_DIR}/driver/tts/hojo/runtime-files.txt"
+runtime_files+=("${hojo_files[@]}")
 for index in {0..27}; do
     runtime_files+=("models-for-asr-chain/llm/qwen3-1.7b/qwen3_p128_l${index}_together.axmodel")
 done
-for index in {0..9}; do
-    runtime_files+=("models-for-asr-chain/tts/hojo/models/lm_s8/qwen3_p8_l${index}_together.axmodel")
-done
+while read -r _hash _size asset; do
+    [[ -n "$asset" ]] || continue
+    runtime_files+=("models-for-asr-chain/tts/m5-npu1-int8/${asset}")
+done < <(tail -n +2 "${SDK_DIR}/driver/tts/m5/npu1-model-manifest.txt")
 
 for relative_path in "${runtime_files[@]}"; do
     file="${SDK_DIR}/${relative_path}"

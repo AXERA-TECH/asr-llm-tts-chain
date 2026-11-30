@@ -3,7 +3,6 @@
 #include "configui/apm-config.h"
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -18,8 +17,7 @@ struct Detection {
 
 class Runtime {
  public:
-  Runtime(const apm_example::AppConfig::Kws& config,
-          std::function<void()> lock, std::function<void()> unlock);
+  explicit Runtime(const apm_example::AppConfig::Kws& config);
   ~Runtime();
   Runtime(const Runtime&) = delete;
   Runtime& operator=(const Runtime&) = delete;

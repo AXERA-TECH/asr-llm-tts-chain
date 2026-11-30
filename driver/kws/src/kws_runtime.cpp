@@ -1,7 +1,6 @@
 #include "kws_runtime.h"
 
-#include "ax_engine_api.h"
-#include "ax_sys_api.h"
+#include "../../cpu/ort_model.h"
 
 #include <algorithm>
 #include <array>
@@ -13,7 +12,6 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
-#include <unordered_map>
 
 namespace kws {
 namespace {
@@ -30,7 +28,6 @@ constexpr int kMfccBins = 40;
 constexpr int kClasses = 8;
 constexpr int kStateCount = 6;
 constexpr int kWarmupFrames = 100;
-constexpr int kAlignment = 128;
 constexpr std::size_t kFrontendFloats =
     kWindow + kMagnitudeBins * kMelBins + kMelBins * kMfccBins + kMfccBins;
 constexpr const char* kStateInputs[kStateCount] = {
@@ -42,142 +39,32 @@ constexpr const char* kStateOutputs[kStateCount] = {
 
 class Engine {
  public:
-  ~Engine() { Release(); }
-
-  void Init(const std::string& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) throw std::runtime_error("cannot read AXModel: " + path);
-    input.seekg(0, std::ios::end);
-    const auto size = input.tellg();
-    if (size <= 0 || size > static_cast<std::streamoff>(UINT32_MAX))
-      throw std::runtime_error("invalid AXModel size");
-    input.seekg(0);
-    std::vector<char> model(static_cast<std::size_t>(size));
-    input.read(model.data(), size);
-    if (!input) throw std::runtime_error("truncated AXModel");
-    const AX_S32 status = AX_ENGINE_CreateHandle(
-        &handle_, model.data(), static_cast<AX_U32>(model.size()));
-    if (status != 0 || !handle_)
-      throw std::runtime_error("AX_ENGINE_CreateHandle failed: " +
-                               std::to_string(status));
-    const auto little = static_cast<AX_ENGINE_NPU_SET_T>(0x2U);
-    if (AX_ENGINE_SetAffinity(handle_, little) != 0)
-      throw std::runtime_error("cannot select LITTLE affinity 0x2");
-    AX_ENGINE_NPU_SET_T actual = 0;
-    if (AX_ENGINE_GetAffinity(handle_, &actual) != 0 || actual != little)
-      throw std::runtime_error("KWS affinity is not LITTLE 0x2");
-    if (AX_ENGINE_CreateContext(handle_) != 0 ||
-        AX_ENGINE_GetIOInfo(handle_, &info_) != 0 || !info_)
-      throw std::runtime_error("cannot create KWS AX Engine context");
-    io_.nInputSize = info_->nInputSize;
-    io_.nOutputSize = info_->nOutputSize;
-    io_.pInputs = new AX_ENGINE_IO_BUFFER_T[io_.nInputSize]{};
-    io_.pOutputs = new AX_ENGINE_IO_BUFFER_T[io_.nOutputSize]{};
-    AX_S8 input_tag[] = "KWS-INPUT";
-    AX_S8 output_tag[] = "KWS-OUTPUT";
-    for (AX_U32 i = 0; i < io_.nInputSize; ++i) {
-      io_.pInputs[i].nSize = info_->pInputs[i].nSize;
-      if (AX_SYS_MemAlloc(&io_.pInputs[i].phyAddr, &io_.pInputs[i].pVirAddr,
-                          io_.pInputs[i].nSize, kAlignment, input_tag) != 0)
-        throw std::runtime_error("cannot allocate KWS input");
-      inputs_[info_->pInputs[i].pName] = static_cast<int>(i);
-    }
-    for (AX_U32 i = 0; i < io_.nOutputSize; ++i) {
-      io_.pOutputs[i].nSize = info_->pOutputs[i].nSize;
-      if (AX_SYS_MemAlloc(&io_.pOutputs[i].phyAddr, &io_.pOutputs[i].pVirAddr,
-                          io_.pOutputs[i].nSize, kAlignment, output_tag) != 0)
-        throw std::runtime_error("cannot allocate KWS output");
-      outputs_[info_->pOutputs[i].pName] = static_cast<int>(i);
-    }
-    if (InputSize("features") != kMfccBins * sizeof(float) ||
-        OutputSize("logits") != kClasses * sizeof(float))
+  explicit Engine(const std::string& path) : model_(path) {
+    if (model_.InputSize("features") != kMfccBins || model_.OutputSize("logits") != kClasses)
       throw std::runtime_error("KWS model feature/logit ABI mismatch");
     for (int i = 0; i < kStateCount; ++i) {
-      if (InputSize(kStateInputs[i]) != OutputSize(kStateOutputs[i]))
+      if (model_.InputSize(kStateInputs[i]) != model_.OutputSize(kStateOutputs[i]))
         throw std::runtime_error("KWS external state ABI mismatch");
     }
-    ResetStates();
-    std::cerr << "[kws] loaded " << path
-              << " affinity=0x2 (NPU1/LITTLE single core)\n";
+    std::cerr << "[kws] loaded CPU model " << path << "\n";
   }
 
-  void ResetStates() {
-    for (const char* name : kStateInputs) {
-      const int index = Input(name);
-      if (index < 0) throw std::runtime_error("missing KWS state input");
-      std::memset(io_.pInputs[index].pVirAddr, 0, io_.pInputs[index].nSize);
-    }
-  }
+  void ResetStates() { model_.ResetInputs(); }
 
   std::array<float, kClasses> Run(const float* feature) {
-    SetInput("features", feature, kMfccBins * sizeof(float));
-    for (AX_U32 i = 0; i < io_.nInputSize; ++i) {
-      if (AX_SYS_MflushCache(io_.pInputs[i].phyAddr, io_.pInputs[i].pVirAddr,
-                             io_.pInputs[i].nSize) != 0)
-        throw std::runtime_error("KWS input cache flush failed");
-    }
-    const AX_S32 status = AX_ENGINE_RunSync(handle_, &io_);
-    if (status != 0)
-      throw std::runtime_error("KWS inference failed: " + std::to_string(status));
-    for (AX_U32 i = 0; i < io_.nOutputSize; ++i) {
-      if (AX_SYS_MinvalidateCache(io_.pOutputs[i].phyAddr,
-                                  io_.pOutputs[i].pVirAddr,
-                                  io_.pOutputs[i].nSize) != 0)
-        throw std::runtime_error("KWS output cache invalidate failed");
-    }
+    model_.SetInput("features", feature, kMfccBins);
+    model_.Run();
     for (int i = 0; i < kStateCount; ++i) {
-      const int from = Output(kStateOutputs[i]);
-      const int to = Input(kStateInputs[i]);
-      std::memcpy(io_.pInputs[to].pVirAddr, io_.pOutputs[from].pVirAddr,
-                  io_.pInputs[to].nSize);
+      const auto& state = model_.Output(kStateOutputs[i]);
+      model_.SetInput(kStateInputs[i], state.data(), state.size());
     }
     std::array<float, kClasses> logits{};
-    const int index = Output("logits");
-    std::memcpy(logits.data(), io_.pOutputs[index].pVirAddr, sizeof(logits));
+    std::copy_n(model_.Output("logits").data(), kClasses, logits.begin());
     return logits;
   }
 
  private:
-  int Input(const std::string& name) const {
-    auto item = inputs_.find(name);
-    return item == inputs_.end() ? -1 : item->second;
-  }
-  int Output(const std::string& name) const {
-    auto item = outputs_.find(name);
-    return item == outputs_.end() ? -1 : item->second;
-  }
-  std::size_t InputSize(const std::string& name) const {
-    const int i = Input(name);
-    return i < 0 ? 0 : io_.pInputs[i].nSize;
-  }
-  std::size_t OutputSize(const std::string& name) const {
-    const int i = Output(name);
-    return i < 0 ? 0 : io_.pOutputs[i].nSize;
-  }
-  void SetInput(const std::string& name, const void* data, std::size_t size) {
-    const int i = Input(name);
-    if (i < 0 || io_.pInputs[i].nSize != size)
-      throw std::runtime_error("invalid KWS input");
-    std::memcpy(io_.pInputs[i].pVirAddr, data, size);
-  }
-  void Release() {
-    for (AX_U32 i = 0; io_.pInputs && i < io_.nInputSize; ++i)
-      if (io_.pInputs[i].pVirAddr)
-        AX_SYS_MemFree(io_.pInputs[i].phyAddr, io_.pInputs[i].pVirAddr);
-    for (AX_U32 i = 0; io_.pOutputs && i < io_.nOutputSize; ++i)
-      if (io_.pOutputs[i].pVirAddr)
-        AX_SYS_MemFree(io_.pOutputs[i].phyAddr, io_.pOutputs[i].pVirAddr);
-    delete[] io_.pInputs;
-    delete[] io_.pOutputs;
-    io_ = {};
-    if (handle_) AX_ENGINE_DestroyHandle(handle_);
-    handle_ = nullptr;
-  }
-  AX_ENGINE_HANDLE handle_ = nullptr;
-  AX_ENGINE_IO_INFO_T* info_ = nullptr;
-  AX_ENGINE_IO_T io_{};
-  std::unordered_map<std::string, int> inputs_;
-  std::unordered_map<std::string, int> outputs_;
+  cpu_inference::FloatModel model_;
 };
 
 std::vector<float> ReadFrontend(const std::string& path) {
@@ -235,30 +122,14 @@ void Fft(std::array<std::complex<float>, kFft>* values) {
 }  // namespace
 
 struct Runtime::Impl {
-  explicit Impl(const apm_example::AppConfig::Kws& c,
-                std::function<void()> lock_fn,
-                std::function<void()> unlock_fn)
-      : config(c), lock(std::move(lock_fn)), unlock(std::move(unlock_fn)),
-        coefficients(ReadFrontend(c.frontend_path)), labels(ReadLabels(c.labels_path)),
-        started(std::chrono::steady_clock::now()) {
-    if (AX_SYS_Init() != 0)
-      throw std::runtime_error("KWS AX_SYS_Init failed");
-    AX_ENGINE_NPU_ATTR_T attributes{};
-    attributes.eHardMode = AX_ENGINE_VIRTUAL_NPU_BIG_LITTLE;
-    const AX_S32 init_status = AX_ENGINE_Init(&attributes);
-    if (init_status != 0)
-      throw std::runtime_error("KWS AX_ENGINE_Init failed: " +
-                               std::to_string(init_status));
-    AX_ENGINE_NPU_ATTR_T active{};
-    if (AX_ENGINE_GetVNPUAttr(&active) != 0 ||
-        active.eHardMode != AX_ENGINE_VIRTUAL_NPU_BIG_LITTLE)
-      throw std::runtime_error("KWS requires BIG_LITTLE (2+1) VNPU mode");
+  explicit Impl(const apm_example::AppConfig::Kws& c)
+      : config(c), engine(c.model_path), coefficients(ReadFrontend(c.frontend_path)),
+        labels(ReadLabels(c.labels_path)), started(std::chrono::steady_clock::now()) {
     window = coefficients.data();
     mel = window + kWindow;
     dct = mel + kMagnitudeBins * kMelBins;
     normalization = dct + kMelBins * kMfccBins;
     BuildDecimator();
-    engine.Init(c.model_path);
     Reset();
   }
 
@@ -340,15 +211,7 @@ struct Runtime::Impl {
       std::copy(audio.begin() + kHop, audio.end(), history.begin());
       const auto feature = Feature(audio);
       const auto begin = std::chrono::steady_clock::now();
-      lock();
-      std::array<float, kClasses> logits;
-      try {
-        logits = engine.Run(feature.data());
-      } catch (...) {
-        unlock();
-        throw;
-      }
-      unlock();
+      const auto logits = engine.Run(feature.data());
       const auto elapsed = std::chrono::steady_clock::now() - begin;
       total_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
       ++calls;
@@ -401,8 +264,6 @@ struct Runtime::Impl {
   }
 
   apm_example::AppConfig::Kws config;
-  std::function<void()> lock;
-  std::function<void()> unlock;
   Engine engine;
   std::vector<float> coefficients;
   std::vector<std::string> labels;
@@ -426,10 +287,8 @@ struct Runtime::Impl {
   std::chrono::steady_clock::time_point started;
 };
 
-Runtime::Runtime(const apm_example::AppConfig::Kws& config,
-                 std::function<void()> lock, std::function<void()> unlock) {
-  if (config.enabled)
-    impl_ = std::make_unique<Impl>(config, std::move(lock), std::move(unlock));
+Runtime::Runtime(const apm_example::AppConfig::Kws& config) {
+  if (config.enabled) impl_ = std::make_unique<Impl>(config);
 }
 
 Runtime::~Runtime() = default;
@@ -450,7 +309,7 @@ void Runtime::Report() const {
   const double elapsed_ms = std::max(
       1.0, std::chrono::duration<double, std::milli>(
                std::chrono::steady_clock::now() - impl_->started).count());
-  std::cerr << "[npu] kws calls=" << impl_->calls
+  std::cerr << "[cpu] kws calls=" << impl_->calls
             << " avg=" << (impl_->calls ? total_ms / impl_->calls : 0.0)
             << "ms busy=" << total_ms << "ms util="
             << total_ms * 100.0 / elapsed_ms << "%\n";

@@ -22,7 +22,7 @@ if [[ -n "${SSH_PASSWORD}" ]]; then
 fi
 
 # Only deploy files consumed by scripts/run-target.sh, the production
-# ASR -> Qwen3 -> Hojo chain, and the optional Gradio configuration UI. Build
+# ASR -> Qwen3 -> TTS chain and the Gradio UI. Build
 # trees, source files and test programs stay on the development host. The
 # config UI is deployed with the same relative layout as the development host
 # so scripts/start-ui.sh and `uv run python framework/configui/*.py` work
@@ -31,15 +31,17 @@ deploy_items=(
     build/run-alsa-apm
     build/audio-pipeline
     build/libfastenhance.so
+    build/libten-vad-cpu.so
+    build/libonnxruntime.so.1
     build/qwen3-worker
     build/hojo-tts-resident
+    build/m5-tts-worker
     config/default-config.yaml
     scripts/run-target.sh
     scripts/check-target-deps.sh
     scripts/clean-history.sh
     scripts/migrate-config.sh
     scripts/start-ui.sh
-    scripts/generate-tts-notices.py
     README.md
     .python-version
     pyproject.toml
@@ -47,12 +49,19 @@ deploy_items=(
     framework/configui/apm-config-ui.py
     framework/configui/sdk-config-ui.py
     framework/configui/runtime-ui.py
+    driver/tts/m5/npu1-model-manifest.txt
+    driver/tts/m5/wetext-runtime-files.txt
+    driver/tts/hojo/runtime-files.txt
+    driver/tts/m5/vendor/LICENSE
+    driver/tts/m5/vendor/NOTICE
+    driver/cpu/onnxruntime-headers/LICENSE
+    driver/vad/cpu/vendor/LICENSE
+    driver/vad/cpu/vendor/NOTICES
     driver/apm/lib/libwebrtc-audio-processing-2.so.1
-    driver/vad/lib/libten_vad.so
     driver/asr/sensevoice/lib/libax_asr_api.so
-    models-for-asr-chain/ns/fastenhance/fastenhance_48k.axmodel
-    models-for-asr-chain/vad/ten-vad/ten-vad.axmodel
-    models-for-asr-chain/kws/artifacts/ax650/kws_75k_npu1.axmodel
+    driver/cpu/models/fastenhance_48k.onnx
+    driver/cpu/models/ten-vad.onnx
+    driver/cpu/models/kws_75k_streaming.onnx
     models-for-asr-chain/kws/artifacts/ax650/frontend.bin
     models-for-asr-chain/kws/artifacts/ax650/labels.txt
     models-for-asr-chain/campplus/campplus.axmodel
@@ -61,42 +70,33 @@ deploy_items=(
     models-for-asr-chain/llm/qwen3-1.7b/qwen3_tokenizer.txt
     models-for-asr-chain/llm/qwen3-1.7b/model.embed_tokens.weight.bfloat16.bin
     models-for-asr-chain/llm/qwen3-1.7b/qwen3_post.axmodel
-    models-for-asr-chain/tts/hojo/models/tokenizer.json
-    models-for-asr-chain/tts/hojo/models/tokenizer_config.json
-    models-for-asr-chain/tts/hojo/models/fine_local.axmodel
-    models-for-asr-chain/tts/hojo/models/decoder_sq.axmodel
-    models-for-asr-chain/tts/hojo/models/speaker_embeds.bin
-    models-for-asr-chain/tts/hojo/models/speaker_vecs.bin
-    models-for-asr-chain/tts/hojo/models/id2code.bin
-    models-for-asr-chain/tts/hojo/models/lm_s8/embed_tokens.bin
-    models-for-asr-chain/tts/hojo/models/lm_s8/post_config.json
-    models-for-asr-chain/tts/hojo/models/lm_s8/tokenizer.txt
-    models-for-asr-chain/tts/hojo/models/lm_s8/qwen3_post.axmodel
     models-for-asr-chain/asr/sensevoice/tokens.txt
     models-for-asr-chain/asr/sensevoice/am.mvn
     models-for-asr-chain/asr/sensevoice/chn_jpn_yue_eng_ko_spectok.bpe.model
 )
+mapfile -t wetext_files < "${SDK_DIR}/driver/tts/m5/wetext-runtime-files.txt"
+deploy_items+=("${wetext_files[@]}")
+mapfile -t hojo_files < "${SDK_DIR}/driver/tts/hojo/runtime-files.txt"
+deploy_items+=("${hojo_files[@]}")
+for notice in "${SDK_DIR}"/models-for-asr-chain/tts/hojo/notices/*.wav; do
+    [[ -r "${notice}" ]] && deploy_items+=("${notice#"${SDK_DIR}/"}")
+done
+if [[ -r "${SDK_DIR}/build/onnxruntime-ThirdPartyNotices.txt" ]]; then
+    deploy_items+=(build/onnxruntime-ThirdPartyNotices.txt)
+fi
 if [[ "${DEPLOY_CONFIG}" == "replace" ]]; then
     deploy_items+=(config/sdk-config.yaml)
 fi
 for index in {0..27}; do
     deploy_items+=("models-for-asr-chain/llm/qwen3-1.7b/qwen3_p128_l${index}_together.axmodel")
 done
-for index in {0..9}; do
-    deploy_items+=("models-for-asr-chain/tts/hojo/models/lm_s8/qwen3_p8_l${index}_together.axmodel")
-done
+while read -r _hash _size asset; do
+    [[ -n "$asset" ]] || continue
+    deploy_items+=("models-for-asr-chain/tts/m5-npu1-int8/${asset}")
+done < <(tail -n +2 "${SDK_DIR}/driver/tts/m5/npu1-model-manifest.txt")
 
 sensevoice_model="models-for-asr-chain/asr/sensevoice/sensevoice.axmodel"
 deploy_items+=("${sensevoice_model}")
-
-# Notices can be generated on the board or synced back to the host. Include
-# available cached WAVs in incremental deployments; missing ones are optional.
-for voice in {0..14}; do
-    language=en
-    ((voice < 13)) || language=zh
-    notice="models-for-asr-chain/tts/hojo/notices/${language}-${voice}.wav"
-    [[ ! -f "${SDK_DIR}/${notice}" ]] || deploy_items+=("${notice}")
-done
 
 manifest_file="$(mktemp)"
 changed_file="$(mktemp)"
@@ -206,7 +206,7 @@ echo "Incremental deploy: ${unchanged_count} unchanged, ${#changed_items[@]} upl
       models-for-asr-chain/tts/hojo/models/Hojo-TTS-Light-40M-voice.npz \
       models-for-asr-chain/asr/sensevoice/streaming_sensevoice.axmodel && \
     chmod +x build/run-alsa-apm build/audio-pipeline build/qwen3-worker \
-      build/hojo-tts-resident scripts/check-target-deps.sh \
+      build/hojo-tts-resident build/m5-tts-worker scripts/check-target-deps.sh \
       scripts/run-target.sh scripts/clean-history.sh scripts/migrate-config.sh \
       scripts/start-ui.sh && \
     chmod 444 config/default-config.yaml && \

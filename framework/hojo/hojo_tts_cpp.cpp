@@ -1,4 +1,4 @@
-// Hojo-TTS-Light-40M full pipeline (AX650/NPU3): ax-llm LM + fine_local + decoder + ISTFT.
+// Hojo-TTS-Light-40M on AX650: ax-llm LM + fine_local + decoder + ISTFT.
 //
 // Usage:
 //   hojo_tts_cpp <lm_dir> <embeds.bin> <num_tokens> <speech_end_id> <max_new_tokens>
@@ -11,6 +11,7 @@
 // env:
 //   AXLLM_DUMP_LOGITS_DIR / AXLLM_DUMP_HIDDEN_DIR  (debug dumps, optional)
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -206,7 +207,8 @@ static void fft_mixed(std::complex<float> *a, int n,
     for (int k = 0; k < n; ++k) a[k] = out[(size_t)k];
 }
 
-static std::vector<float> istft(const float *log_mag, const float *phase, int T, int *out_len)
+static std::vector<float> istft(const float *log_mag, const float *phase, int T, int *out_len,
+                                int frame_stride = TMAX)
 {
     auto tc0 = std::chrono::steady_clock::now();
     std::vector<float> hann_w(NFFT);
@@ -228,11 +230,8 @@ static std::vector<float> istft(const float *log_mag, const float *phase, int T,
         float m, ph;
         for (int f = 0; f < nf; ++f)
         {
-            // decoder outputs (nf, TMAX) row-major (all frames, not just T);
-            // stride is TMAX, not T. Wrong stride here silently reads garbage
-            // and turns the audio into noise.
-            m = std::exp(std::min(log_mag[(size_t)f * TMAX + t], std::log(1e2f)));
-            ph = phase[(size_t)f * TMAX + t];
+            m = std::exp(std::min(log_mag[(size_t)f * frame_stride + t], std::log(1e2f)));
+            ph = phase[(size_t)f * frame_stride + t];
             spec_re[f] = m * std::cos(ph);
             spec_im[f] = m * std::sin(ph);
             if (f == NFFT / 2) spec_im[f] = 0.0f;  // Nyquist real-only
@@ -333,6 +332,50 @@ static int run_axmodel(ax_runner_t &runner, const std::vector<std::pair<std::str
         }
     }
     return 0;
+}
+
+static std::vector<float> decode_waveform(ax_runner_t &decoder, const std::vector<float> &bits,
+                                           int frames, int *wav_len)
+{
+    constexpr int channels = 128;
+    constexpr int bins = NFFT / 2 + 1;
+    // Eight convolutions with kernel size three give an eight-frame receptive radius.
+    constexpr int radius = 8;
+    constexpr size_t frame_bytes = channels * sizeof(float);
+    const auto input_bytes = decoder.get_input("bits").nSize;
+    const int window = input_bytes / frame_bytes;
+    if (input_bytes % frame_bytes || window <= 2 * radius || window > TMAX ||
+        decoder.get_output("mag").nSize != bins * window * sizeof(float) ||
+        decoder.get_output("phase").nSize != bins * window * sizeof(float))
+        throw std::runtime_error("unexpected Hojo decoder tensor sizes");
+
+    std::vector<std::pair<std::string, std::vector<float>>> inputs = {
+        {"bits", std::vector<float>(window * channels)}};
+    std::vector<std::pair<std::string, std::vector<float>>> outputs = {{"mag", {}}, {"phase", {}}};
+    const int step = window == TMAX ? TMAX : window - 2 * radius;
+    if (frames <= step) {
+        std::copy_n(bits.data(), window * channels, inputs[0].second.data());
+        if (run_axmodel(decoder, inputs, &outputs) != 0)
+            throw std::runtime_error("decoder inference failed");
+        return istft(outputs[0].second.data(), outputs[1].second.data(), frames, wav_len, window);
+    }
+
+    std::vector<float> mag(bins * frames), phase(bins * frames);
+    for (int start = 0; start < frames; start += step) {
+        const int count = std::min(step, frames - start);
+        const int left = std::clamp(start - radius, 0, TMAX - window);
+        std::copy_n(bits.data() + left * channels, window * channels, inputs[0].second.data());
+        if (run_axmodel(decoder, inputs, &outputs) != 0)
+            throw std::runtime_error("decoder inference failed");
+        const int offset = start - left;
+        for (int bin = 0; bin < bins; ++bin) {
+            std::copy_n(outputs[0].second.data() + bin * window + offset, count,
+                        mag.data() + bin * frames + start);
+            std::copy_n(outputs[1].second.data() + bin * window + offset, count,
+                        phase.data() + bin * frames + start);
+        }
+    }
+    return istft(mag.data(), phase.data(), frames, wav_len, frames);
 }
 
 static int run_once_main(int argc, char **argv)
@@ -532,6 +575,7 @@ public:
         // decode-only groups; tell the shared runtime these are expected assets.
         setenv("AXLLM_EXPECT_HOJO_TOKENIZER", "1", 1);
         setenv("AXLLM_EXPECT_DECODE_ONLY_PREFILL", "1", 1);
+        setenv("AX_AUDIO_HOJO_NPU1", "1", 1);
         LLMAttrType attr;
         attr.template_filename_axmodel = model_dir + "/qwen3_p8_l%d_together.axmodel";
         attr.filename_post_axmodel = model_dir + "/qwen3_post.axmodel";
@@ -563,11 +607,14 @@ public:
         speaker_embeddings_ = load_bin8(model_root_ + "/speaker_embeds.bin");
         spk_bytes_ = load_bin8(spk_path);
         id2code_bytes_ = load_bin8(id2code_path);
-        std::cerr << "[hojo] resident models loaded\n";
+        std::cerr << "[hojo] resident models loaded affinity=0x2 (NPU1/LITTLE)\n";
     }
 
     ~HojoRuntime() {
         if (engine_ready_) {
+            dec_.deinit();
+            fl_.deinit();
+            llm_.Deinit();
             AX_ENGINE_Deinit();
             AX_SYS_Deinit();
         }
@@ -630,25 +677,20 @@ public:
         for (int t = 0; t < T; ++t)
             for (int b = 0; b < 128; ++b)
                 bits[(size_t)t * 128 + b] = fl_logits[(size_t)t * 128 + b] > 0.0f ? 1.0f : -1.0f;
-        std::vector<std::pair<std::string, std::vector<float>>> dec_in = {{"bits", bits}};
-        std::vector<std::pair<std::string, std::vector<float>>> dec_out = {{"mag", {}}, {"phase", {}}};
-        if (run_axmodel(dec_, dec_in, &dec_out) != 0)
-            throw std::runtime_error("decoder inference failed");
         int wav_len = 0;
-        const auto &mag = dec_out[0].second;
-        const auto &phase = dec_out[1].second;
-        auto wav = istft(mag.data(), phase.data(), T, &wav_len);
+        auto wav = decode_waveform(dec_, bits, T, &wav_len);
         write_wav(out_wav, wav);
         const double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const double audio = static_cast<double>(wav_len) / SR;
         std::cerr << "[hojo] resident synthesis tokens=" << ids.size()
                   << " audio_tokens=" << T << " wav=" << wav_len
                   << " lm=" << std::chrono::duration<double>(t_lm - t0).count()
-                  << "s total=" << total << "s\n";
+                  << "s total=" << total << "s audio=" << audio << "s RTF=" << total / audio << "\n";
         return true;
     }
 
     // CPU-only: no AX Engine calls, KV cache mutation or model inference.
-    // The parent sends PREPARE while Qwen owns the NPU2 Cell.
+    // The parent can send PREPARE while Qwen is generating on NPU2.
     void Prepare(uint64_t id, const std::string& text, int voice) {
         if (prepared_.count(id)) throw std::runtime_error("duplicate prepared id");
         auto embeds = make_prompt_embeddings(*tokenizer_, embed_tokens_,

@@ -68,31 +68,34 @@ int main(int argc, char** argv) {
   c.hojo_tts.enabled = scenario != "disabled";
   c.hojo_tts.runner = argv[2];
   c.hojo_tts.output_dir = (root / "tts with spaces").string();
-  c.hojo_tts.queue_capacity = 1; // A tiny preparation queue must not deadlock.
+  c.hojo_tts.npu_lock_file = (root / "little.lock").string();
+  c.hojo_tts.queue_capacity = 1; // A tiny synthesis queue must not deadlock.
   c.hojo_tts.min_chinese_characters = c.hojo_tts.min_english_words = 1;
   c.hojo_tts.notice_dir = (root / "notices").string();
+  c.hojo_tts.keep_wav = true;
   if (scenario.rfind("overflow", 0) == 0) c.hojo_tts.backlog_threshold = 2;
   if (scenario == "translation_zh" || scenario == "translation_en") c.llm.translation_mode = true;
   c.output.temp_dir = (root / "segments").string();
   c.output.mp3_dir = (root / "mp3").string();
   c.output.text_file = (root / "asr.txt").string();
-  Npu2CellArbiter arbiter(c.llm.npu_lock_file);
+  NpuPartitionLock arbiter(c.llm.npu_lock_file);
+  NpuPartitionLock little(c.hojo_tts.npu_lock_file);
   PlaybackMixer mixer;
   std::size_t plays = 0;
   std::size_t notices = 0;
-  ResultWorker worker(c, &arbiter, [&](std::vector<int16_t> pcm) {
+  ResultWorker worker(c, &arbiter, [&](std::vector<int16_t> pcm, const ReplyTiming& timing) {
     assert(pcm.size() == 480); // Mock generates 240 samples at 24 kHz.
     const bool notice = pcm[0] == 222;
     if (notice) ++notices;
     ++plays;
     std::ofstream(root / "events", std::ios::app) << (notice ? "NOTICE\n" : "PLAY\n");
-    mixer.AppendTts(std::move(pcm));
+    mixer.AppendTts(std::move(pcm), timing);
     if (scenario != "overflow_audio" || notice) {
       std::vector<int16_t> output(480);
       mixer.Mix(&output, false);
       assert(mixer.PendingFrames() == 0);
     }
-  }, &mixer);
+  }, &mixer, &little);
   Segment s;
   s.samples.resize(1600, 100);
   s.wall_start = WallClock::now();
@@ -110,9 +113,9 @@ int main(int argc, char** argv) {
   const std::size_t expected = scenario == "overflow_audio" ? 3 :
       scenario.rfind("overflow", 0) == 0 ? 3 :
       scenario == "filtered" ? 2 :
-      (scenario == "disabled" || scenario == "disconnect") ? 0 :
-      (scenario == "error" || scenario == "empty" ||
-       scenario == "prepare_error" || scenario == "synth_error" ? 2 : 4);
+      scenario == "disabled" ? 0 : scenario == "disconnect" ? 1 :
+      (scenario == "prepare_error" || scenario == "synth_error") ? 2 :
+      (scenario == "error" || scenario == "empty" || scenario == "mismatch") ? 3 : 4;
   assert(plays == expected);
   if (scenario.rfind("overflow", 0) == 0) assert(notices == 1);
   std::cout << "PASS " << scenario << " playback chunks=" << plays << '\n';

@@ -72,7 +72,7 @@ struct AppConfig {
   // ALSA backend and the Python orchestration page consume one YAML document.
   struct FastEnhance {
     bool enabled = true;
-    std::string model_path = "models-for-asr-chain/ns/fastenhance/fastenhance_48k.axmodel";
+    std::string model_path = "driver/cpu/models/fastenhance_48k.onnx";
     std::string library;
     int npu_core = 0;
     bool monitor_enabled = false;
@@ -81,7 +81,7 @@ struct AppConfig {
   struct Kws {
     bool enabled = true;
     std::string model_path =
-        "models-for-asr-chain/kws/artifacts/ax650/kws_75k_npu1.axmodel";
+        "driver/cpu/models/kws_75k_streaming.onnx";
     std::string frontend_path =
         "models-for-asr-chain/kws/artifacts/ax650/frontend.bin";
     std::string labels_path =
@@ -97,7 +97,7 @@ struct AppConfig {
 
   struct Vad {
     bool enabled = true;
-    std::string model_path = "models-for-asr-chain/vad/ten-vad/ten-vad.axmodel";
+    std::string model_path = "driver/cpu/models/ten-vad.onnx";
     std::string library;
     int npu_core = 0;
     // Python TEN-VAD worker input buffering; accepted here because this
@@ -170,7 +170,8 @@ struct AppConfig {
   struct HojoTts {
     bool enabled = false;
     std::string runner = "build/hojo-tts-resident";
-    std::string model_path = "models-for-asr-chain/tts/hojo/models";
+    std::string model_path = "models-for-asr-chain/tts/hojo-npu1/models";
+    std::string npu_lock_file = "/tmp/ax-audio-sdk-npu1.lock";
     // Hojo's model package fixes English voices to 0..12 and Chinese voices
     // to 13..14. Keep separate selections so language routing is unambiguous.
     int english_voice = 9;
@@ -184,8 +185,24 @@ struct AppConfig {
     std::string notice_dir = "models-for-asr-chain/tts/hojo/notices";
     std::string output_dir = "/tmp/ax-audio-sdk/hojo-output";
     float playback_gain = 1.0f;
-    int npu_core = 1;
+    int npu_core = 0;
   } hojo_tts;
+
+  struct M5Tts {
+    bool enabled = false;
+    std::string runner = "build/m5-tts-worker";
+    bool text_normalization = false;
+    std::string normalizer_library = "build/libwetext_processor_c.so";
+    std::string normalizer_model_dir = "models-for-asr-chain/tts/wetext";
+    std::string model_path = "models-for-asr-chain/tts/m5-npu1-int8/models";
+    std::string npu_lock_file = "/tmp/ax-audio-sdk-npu1.lock";
+    std::string prompt_wav = "models-for-asr-chain/tts/m5-npu1-int8/samples/aslp_default_voice.wav";
+    std::string prompt_text = "猪携带该疾病，然后通过蚊子传染给人类。";
+    int max_frames = 250;
+    bool keep_wav = true;
+    std::string output_dir = "/tmp/ax-audio-sdk/m5-output";
+    float playback_gain = 1.0f;
+  } m5_tts;
 
   struct Output {
     std::string temp_dir = "/tmp/ax-audio-sdk/segments";
@@ -205,6 +222,12 @@ struct AppConfig {
     std::string log_level = "info";
     bool playback_enabled = true;
   } runtime;
+
+  int EnabledTtsCount() const { return hojo_tts.enabled + m5_tts.enabled; }
+  const std::string& LittleLock() const {
+    if (hojo_tts.enabled) return hojo_tts.npu_lock_file;
+    return m5_tts.npu_lock_file;
+  }
 };
 
 // Loads the complete shared mapping used by audio-pipeline. No external YAML

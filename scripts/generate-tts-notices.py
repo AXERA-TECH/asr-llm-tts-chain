@@ -53,7 +53,7 @@ def main() -> None:
                str(model / "fine_local.axmodel"), str(model / "decoder_sq.axmodel"),
                str(model / "speaker_vecs.bin"), str(model / "id2code.bin")]
     # The generation process uses the same lock as the production chain.
-    with Path(config["llm"]["npu_lock_file"]).open("a") as lock:
+    with Path(tts.get("npu_lock_file", "/tmp/ax-audio-sdk-npu1.lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    text=True, env=env, cwd=SDK)

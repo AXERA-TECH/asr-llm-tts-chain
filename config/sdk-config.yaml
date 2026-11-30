@@ -44,26 +44,23 @@ apm:
   high_pass_filter_enabled: true
 fastenhance:
   enabled: true
-  model_path: models-for-asr-chain/ns/fastenhance/fastenhance_48k.axmodel
-  npu_core: 0
+  model_path: driver/cpu/models/fastenhance_48k.onnx
   monitor_enabled: true
   library: build/libfastenhance.so
 kws:
   enabled: true
-  model_path: models-for-asr-chain/kws/artifacts/ax650/kws_75k_npu1.axmodel
+  model_path: driver/cpu/models/kws_75k_streaming.onnx
   frontend_path: models-for-asr-chain/kws/artifacts/ax650/frontend.bin
   labels_path: models-for-asr-chain/kws/artifacts/ax650/labels.txt
   output_file: /tmp/ax-audio-sdk/kws.txt
-  npu_core: 0
   input_buffer_ms: 500
   threshold: 0.8
   stable_frames: 3
   cooldown_ms: 500
 vad:
   enabled: true
-  model_path: models-for-asr-chain/vad/ten-vad/ten-vad.axmodel
-  library: driver/vad/lib/libten_vad.so
-  npu_core: 0
+  model_path: driver/cpu/models/ten-vad.onnx
+  library: build/libten-vad-cpu.so
   input_buffer_ms: 2000
   hop_ms: 16
   threshold: 0.5
@@ -117,21 +114,36 @@ llm:
   output_file: /tmp/ax-audio-sdk/llm.txt
   npu_lock_file: /tmp/ax-audio-sdk-npu2.lock
 hojo_tts:
-  enabled: true
+  enabled: false
   runner: build/hojo-tts-resident
-  model_path: models-for-asr-chain/tts/hojo/models
-  english_voice: 7
+  model_path: models-for-asr-chain/tts/hojo-npu1/models
+  npu_lock_file: /tmp/ax-audio-sdk-npu1.lock
+  npu_core: 0
+  english_voice: 9
   chinese_voice: 13
+  max_new_tokens: 1600
+  queue_capacity: 0
+  keep_wav: true
   min_chinese_characters: 20
   min_english_words: 10
   backlog_threshold: 8
   notice_dir: models-for-asr-chain/tts/hojo/notices
-  max_new_tokens: 1600
-  queue_capacity: 0
-  keep_wav: true
   output_dir: /tmp/ax-audio-sdk/hojo-output
   playback_gain: 1.0
-  npu_core: 1
+m5_tts:
+  enabled: true
+  runner: build/m5-tts-worker
+  text_normalization: true
+  normalizer_library: build/libwetext_processor_c.so
+  normalizer_model_dir: models-for-asr-chain/tts/wetext
+  model_path: models-for-asr-chain/tts/m5-npu1-int8/models
+  npu_lock_file: /tmp/ax-audio-sdk-npu1.lock
+  prompt_wav: models-for-asr-chain/tts/m5-npu1-int8/samples/aslp_default_voice.wav
+  prompt_text: 猪携带该疾病，然后通过蚊子传染给人类。
+  max_frames: 250
+  keep_wav: true
+  output_dir: /tmp/ax-audio-sdk/m5-output
+  playback_gain: 1.0
 output:
   temp_dir: /tmp/ax-audio-sdk/segments
   text_file: /tmp/ax-audio-sdk/transcript.txt

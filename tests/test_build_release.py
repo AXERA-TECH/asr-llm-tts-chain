@@ -12,7 +12,15 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS = {
     "audio-pipeline", "run-alsa-apm", "libfastenhance.so",
-    "qwen3-worker", "hojo-tts-resident",
+    "qwen3-worker", "hojo-tts-resident", "m5-tts-worker", "libten-vad-cpu.so", "libonnxruntime.so.1",
+}
+WETEXT_MANIFEST = "driver/tts/m5/wetext-runtime-files.txt"
+WETEXT_FILES = (ROOT / WETEXT_MANIFEST).read_text().splitlines()
+LICENSES = {
+    "driver/cpu/onnxruntime-headers/LICENSE",
+    "driver/vad/cpu/vendor/LICENSE", "driver/vad/cpu/vendor/NOTICES",
+    "driver/tts/m5/vendor/LICENSE", "driver/tts/m5/vendor/NOTICE",
+    *(str(path.relative_to(ROOT)) for path in (ROOT / "driver/tts/m5/vendor/LICENSES").iterdir()),
 }
 FAKE_TOOL = r'''#!/usr/bin/env python3
 import os
@@ -33,10 +41,15 @@ if tool == "fake-cxx":
         sys.exit(8)
     target = Path(args[args.index("-o") + 1])
 elif args[0] == "--build":
-    name = args[args.index("--target") + 1]
-    if name == "kaldi-native-fbank-core" or name == os.environ.get("MISSING_TARGET"):
-        sys.exit(0)
-    target = Path(args[1]).parent / name
+    specs = args[args.index("--target") + 1:]
+    for name in specs[:specs.index("-j2") if "-j2" in specs else len(specs)]:
+        if name == "kaldi-native-fbank-core" or name == os.environ.get("MISSING_TARGET"):
+            continue
+        name = {"fastenhance": "libfastenhance.so", "ten-vad-cpu": "libten-vad-cpu.so"}.get(name, name)
+        target = Path(args[1]).parent / name
+        target.write_text("fake compiled artifact\n")
+        target.chmod(0o755)
+    sys.exit(0)
 else:
     sys.exit(0)
 target.write_text("fake compiled artifact\n")
@@ -51,7 +64,7 @@ class BuildReleaseTest(unittest.TestCase):
         base = Path(self.temporary.name)
         self.repo = base / "repo with spaces"
         self.repo.mkdir()
-        for relative in ("scripts/build.sh", "driver/ns/build-fastenhance.sh", ".gitignore"):
+        for relative in ("scripts/build.sh", "driver/ns/build-fastenhance.sh", ".gitignore", WETEXT_MANIFEST, *LICENSES):
             dest = self.repo / relative
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / relative, dest)
@@ -64,6 +77,10 @@ class BuildReleaseTest(unittest.TestCase):
         cache = self.build / "campplus-third_party/kaldi-native-fbank-1.22.3/CMakeLists.txt"
         cache.parent.mkdir(parents=True)
         cache.write_text("cached third-party source\n")
+        for path in WETEXT_FILES:
+            asset = self.repo / path
+            asset.parent.mkdir(parents=True, exist_ok=True)
+            asset.write_text("fake WeTextProcessing asset\n")
         tools = base / "tools"
         tools.mkdir()
         for name in ("fake-cxx", "cmake", "tar"):
@@ -75,11 +92,17 @@ class BuildReleaseTest(unittest.TestCase):
         (sdk / "include/alsa/asoundlib.h").touch()
         (sdk / "lib").mkdir()
         (sdk / "lib/libasound.so").touch()
+        ort = base / "onnxruntime"
+        (ort / "include").mkdir(parents=True)
+        (ort / "lib").mkdir()
+        (ort / "include/onnxruntime_cxx_api.h").touch()
+        (ort / "lib/libonnxruntime.so").write_text("fake compiled artifact\n")
+        (ort / "ThirdPartyNotices.txt").write_text("fake notices\n")
         self.env = os.environ.copy()
         self.env.update(
             PATH=f"{tools}:{os.environ['PATH']}",
             CC=str(tools / "fake-cxx"), CXX=str(tools / "fake-cxx"),
-            AX650_SDK_ROOT=str(sdk), CROSS_SYSROOT="", ALSA_SYSROOT="",
+            AX650_SDK_ROOT=str(sdk), ONNXRUNTIME_ROOT=str(ort), CROSS_SYSROOT="", ALSA_SYSROOT="",
             ALSA_INCLUDE_DIR=str(sdk / "include"), ALSA_LIBRARY=str(sdk / "lib/libasound.so"),
             REAL_TAR=shutil.which("tar"),
         )
@@ -113,7 +136,9 @@ class BuildReleaseTest(unittest.TestCase):
                          rf"^build_release_\d{{8}}-\d{{6}}_{self.commit[:12]}\.tar\.gz$")
         with tarfile.open(archives[0]) as archive:
             self.assertEqual(set(archive.getnames()),
-                             {f"build/{name}" for name in ARTIFACTS | {"VERSION"}})
+                             {f"build/{name}" for name in ARTIFACTS | {"VERSION"}} |
+                             LICENSES | set(WETEXT_FILES) | {"driver/tts/m5/vendor/LICENSES",
+                                         "build/onnxruntime-ThirdPartyNotices.txt"})
             version = archive.extractfile("build/VERSION").read().decode()
             self.assertIn(f"commit={self.commit}\n", version)
             self.assertRegex(version, r"build_date=\d{4}-\d{2}-\d{2}T.*[+-]\d{4}\n")
@@ -155,9 +180,9 @@ class BuildReleaseTest(unittest.TestCase):
         self.assertFalse((self.build / "VERSION").exists())
 
     def test_missing_output_prevents_publication(self):
-        result = self.run_build(MISSING_TARGET="hojo-tts-resident")
+        result = self.run_build(MISSING_TARGET="m5-tts-worker")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("missing or empty build/hojo-tts-resident", result.stderr)
+        self.assertIn("missing or empty build/m5-tts-worker", result.stderr)
         self.assert_old_preserved()
 
     def test_compile_failure_preserves_history(self):

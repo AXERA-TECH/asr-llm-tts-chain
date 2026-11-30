@@ -14,6 +14,21 @@
 #define AX_CMM_ALIGN_SIZE 128
 const char *AX_CMM_SESSION_NAME = "npu";
 
+static bool bind_hojo_little(AX_ENGINE_HANDLE handle)
+{
+    if (std::getenv("AX_AUDIO_HOJO_NPU1") == nullptr) return true;
+    AX_ENGINE_MODEL_TYPE_T type{};
+    AX_ENGINE_NPU_SET_T affinity{};
+    if (AX_ENGINE_GetHandleModelType(handle, &type) != 0 || type != AX_ENGINE_MODEL_TYPE0 ||
+        AX_ENGINE_SetAffinity(handle, 0x2) != 0 ||
+        AX_ENGINE_GetAffinity(handle, &affinity) != 0 || affinity != 0x2)
+    {
+        ALOGE("Hojo requires an NPU1 model bound to LITTLE (0x2)");
+        return false;
+    }
+    return true;
+}
+
 typedef enum
 {
     AX_ENGINE_ABST_DEFAULT = 0,
@@ -497,6 +512,11 @@ int ax_runner_ax650::init(char *model_buffer, size_t model_size, int /*devid*/)
         m_handle = nullptr;
         return ret;
     }
+    if (!bind_hojo_little(m_handle->handle))
+    {
+        deinit();
+        return -1;
+    }
     ret = AX_ENGINE_CreateContextV2(m_handle->handle, &m_handle->context);
     if (ret != 0)
     {
@@ -560,6 +580,11 @@ int ax_runner_ax650::load_handle_reuse_io(const char *model_file, int /*devid*/)
         return ret;
     }
 
+    if (!bind_hojo_little(m_handle->handle))
+    {
+        unload_handle_keep_io();
+        return -1;
+    }
     ret = AX_ENGINE_CreateContextV2(m_handle->handle, &m_handle->context);
     if (ret != 0)
     {

@@ -42,6 +42,7 @@ set(AXLLM_RUNTIME_SOURCES
     "${AXLLM_DIR}/src/runner/ax_model_runner/ax_model_runner_ax650.cpp")
 
 add_library(axllm_runtime STATIC ${AXLLM_RUNTIME_SOURCES})
+target_compile_definitions(axllm_runtime PRIVATE AX_AUDIO_QWEN_NPU2)
 target_include_directories(axllm_runtime
     PUBLIC
         "${AXLLM_DIR}/src"
