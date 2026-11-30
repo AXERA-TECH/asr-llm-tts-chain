@@ -2,11 +2,11 @@
 
 AX Audio SDK 是面向 AX8850 板端的实时会议音频处理链路。它把 ALSA 采集、WebRTC
 AudioProcessing（APM）、CPU KWS 监听、CPU FastEnhance 降噪、CPU TEN-VAD、SenseVoice 语音识别和
-音频归档、Qwen3-1.7B 文本生成和 M5-TTS 流式语音合成组合成一个可部署的工程。板端主程序是原生 C++，启动时只依赖板端动态库和
-模型；Python/Gradio 用于配置页面和随 `run-target.sh` 启动的运行状态页面。
+音频归档、Qwen3-1.7B 文本生成和 M5-TTS 流式语音合成组合成一个可部署的工程。板端主管线
+和运行器使用原生 C++。Python/Gradio 用于配置页面和随 `run-target.sh` 启动的运行状态页面。
 
 > **KWS 模型说明：**仓库随附的 KWS ONNX 使用 74,736 参数的外部状态流式网络，
-> 当前权重只经过有限训练，用于验证采集、预处理、NPU 转换、流式状态和音频链路集成，
+> 当前权重只经过有限训练，用于验证采集、预处理、ONNX Runtime CPU 推理、流式状态和音频链路集成，
 > 不代表可用于生产的识别精度。实际产品必须使用自己的数据充分训练，并替换匹配的
 > ONNX、MFCC 前端系数和标签文件。
 
@@ -14,11 +14,14 @@ AudioProcessing（APM）、CPU KWS 监听、CPU FastEnhance 降噪、CPU TEN-VAD
 
 ![AX8850 音频链路](images/framework.png)
 
+图中的波束成形、DOA 和通过关键词控制 ASR 是架构预留项。当前分支的 KWS 将命中写入
+终端日志和结果文件。实际处理顺序、CPU/NPU 分工和播放路径见「组件边界」。
+
 ## 快速开始
 
 以下命令以 Ubuntu/Debian x86_64 开发机和可通过 SSH 访问的 AX8850 板端为例。
-仓库仅保留最新的预编译包，直接解压即可部署，无需在开发机重新编译或安装交叉编译依赖。
-修改源码或需要适配其他板端环境时，再按「详细细节」第 1–3 节自行编译。
+有与源码提交和目标板环境匹配的预编译包时，可直接解压部署。全新检出当前分支后，
+请先取得匹配的发布包，或按「详细细节」第 1–3 节从源码构建。
 
 ### 1. 克隆项目和模型
 
@@ -32,32 +35,41 @@ curl --proto '=https' --tlsv1.2 -sSf \
 export PATH="$HOME/.local/bin:$PATH"
 git xet install
 git clone https://huggingface.co/AXERA-TECH/models-for-asr-chain
-python3 scripts/fetch-cpu-frontend.py
 python3 scripts/fetch-m5-tts.py
-# Hojo NPU1 构建见 driver/tts/hojo/README.md
 ```
 
-克隆完成后确认存在 `models-for-asr-chain/asr/sensevoice/sensevoice.axmodel`、
-`models-for-asr-chain/llm/qwen3-1.7b/`、`models-for-asr-chain/tts/hojo-npu1/models/`
-和 `models-for-asr-chain/tts/m5-npu1-int8/models/`，
-模型必须是完整文件，不能只有 Xet 指针文件。
+`models-for-asr-chain/` 是独立模型仓库，也可复制一份已准备好的模型工作目录到项目根目录。
+部署前确认 SenseVoice、Qwen3、CAMPPlus、KWS 前端参数和标签、Hojo NPU1 以及 M5 NPU1
+资源齐全。大文件应已完成下载。当前自动部署和默认依赖检查始终包含 Hojo 运行文件，
+即使 `hojo_tts.enabled: false`。若模型树里还没有 `tts/hojo-npu1/models/`，请按
+[Hojo NPU1 模型编译说明](driver/tts/hojo/README.md#编译-npu1-模型)准备。
+三个 CPU ONNX 模型随 SDK 提供，位于 `driver/cpu/models/`。
 
 ### 2. 解压预编译包
 
-预编译包位于项目根目录，命名规则为
-`build_release_<YYYYMMDD-HHMMSS>_<12位Git提交号>.tar.gz`。日期时间为开发机本地时区的
-编译完成时间；构建时存在已跟踪文件的未提交修改，Git 提交号后会附加 `-dirty`。
-由于只保留最新包，可直接使用通配符解压：
+完整构建生成 `build_release_<YYYYMMDD-HHMMSS>_<12位Git提交号>.tar.gz`。日期时间为构建
+完成时的开发机本地时间。如果构建开始时有已跟踪文件的未提交修改，版本带 `-dirty`，
+表示仅凭提交号无法还原该包的源码。请选择没有 `-dirty` 标记的完整包并核对版本。归档
+纳入 Git 后，包内 `commit` 仍指向构建时的源码提交，发布归档提交可以比源码提交更新。
 
 ```bash
-tar -xzf build_release_*.tar.gz
-cat build/VERSION
+archive=/path/to/build_release.tar.gz  # 换成实际归档路径
+version_info="$(tar -xOzf "$archive" build/VERSION)"
+printf '%s\n' "$version_info"
+source_commit="$(printf '%s\n' "$version_info" | sed -n 's/^commit=//p')"
+git diff --exit-code --stat "$source_commit" HEAD -- . \
+  ':(top,exclude)build_release.tar.gz' ':(top,exclude)build_release_*.tar.gz'
 ```
 
-解压后，`build/` 中包含 `audio-pipeline`、`run-alsa-apm`、`qwen3-worker`、
-`m5-tts-worker`、`hojo-tts-resident`、CPU 前端和 WeTextProcessing 动态库，以及记录构建信息的
-`VERSION`。发布包同时包含 WeTextProcessing 的中英文归一化规则。ASR、Qwen 和 TTS 模型按第 1 步准备。
-如果预编译包缺少 `build/m5-tts-worker` 或 `build/libwetext_processor_c.so`，请按下文交叉编译。
+确认版本信息完整且上述比较没有差异后，在项目根目录解压。
+
+```bash
+tar -xzf "$archive"
+```
+
+当前完整包包含主管线、ALSA 前端、Qwen3、Hojo 和 M5 worker，CPU 前端动态库、ONNX Runtime、
+WeTextProcessing 动态库和中英文归一化规则，以及 `build/VERSION`。CPU ONNX 随源码交付，
+板端模型及 KWS 的前端参数和标签按第 1 步准备。
 
 ### 3. 准备板端并部署到 AX8850
 
@@ -94,7 +106,8 @@ aplay -l
 ```
 
 在局域网浏览器访问 `http://<板端IP>:7870`（APM 子页面为 `7871`），按实际的采集和
-播放设备保存配置。优先使用 `hw:CARD=<声卡名>,DEV=0` 绑定设备，参见「输入硬件」。
+播放设备保存配置。完整链路的采集和播放都设为 `48000` Hz，通道数按设备能力填写。
+优先使用 `hw:CARD=<声卡名>,DEV=0` 绑定设备，参见「输入硬件」。
 
 ### 5. 使用脚本开启运行
 
@@ -105,8 +118,9 @@ cd /opt/ax-audio-sdk
 ./scripts/run-target.sh
 ```
 
-默认配置下，日志出现 `ASR -> Qwen3 -> M5-TTS chain is ready` 表示链路就绪，
-运行日志和识别结果可在 `http://<板端IP>:7862` 查看。`run-target.sh` 默认启用状态页，
+默认配置下，`ASR -> Qwen3 -> M5-TTS chain is ready` 表示该组合已启用。请确认日志中没有
+`failed to start SenseVoice` 或 ALSA 启动错误，再实际说一句话，核对转录、Qwen 回复和播报。
+识别和合成状态可在 `http://<板端IP>:7862` 查看。`run-target.sh` 默认启用状态页，
 缺少 `uv` 时会在启动主管线前退出；只运行主管线可用
 `RUNTIME_UI_ENABLED=0 ./scripts/run-target.sh`。
 
@@ -123,16 +137,16 @@ SDK 应保持同一版本，并确认板端已切换为 `BIG_LITTLE`（2+1）VNP
 
 ### 1. 准备开发机
 
-使用预编译包部署时，无需安装本节的交叉编译依赖；解压步骤见「快速开始」第 2 步，
-随后按第 4–5 节准备板端、部署并运行。以下开发机构建步骤供自行编译时使用。
+使用匹配的预编译包时，按「快速开始」第 2 步解压，随后按第 4–5 节准备板端、部署并运行。
+以下开发机依赖供从源码构建使用。
 
 开发机构建要求与板端运行基线如下；板端版本是已验证环境，其他环境需核对 ABI 兼容性：
 
 | 环境 | 组件 | 要求 / 已验证基线 | 依据 |
 | --- | --- | --- | --- |
-| 开发机 | CMake | ≥ 3.16 | `driver/tts/m5/CMakeLists.txt`、`driver/llm/CMakeLists.txt` |
+| 开发机 | CMake | ≥ 3.16 | `driver/llm/CMakeLists.txt`、`driver/tts/hojo/CMakeLists.txt` |
 | 开发机 / 板端页面 | Python | ≥ 3.12；项目 `.python-version` 固定为 3.12，可由 `uv` 管理 | `pyproject.toml`、`.python-version` |
-| 开发机 / 板端页面 | uv | 配置页及默认启用的运行状态页必需；同步依赖用 `uv sync --locked` | `scripts/start-ui.sh`、`scripts/run-target.sh` |
+| 开发机 / 板端页面 | uv | 开发机生成 WeText 规则，板端启动配置页和状态页。页面依赖用 `uv sync --locked` 同步 | `scripts/prepare-wetext.sh`、`scripts/start-ui.sh`、`scripts/run-target.sh` |
 | 开发机 | AArch64 GCC / g++ | Ubuntu 22.04 板端使用 GCC 11.x 与 Jammy ARM64 sysroot；其他环境按用户态匹配 | 下方工具链说明与板端 GCC 11.4 基线 |
 | 开发机 | 交叉编译依赖 | ARM64 libc 开发头文件、libgcc、Linux UAPI 头文件和 binutils（如 `libc6-dev-arm64-cross`、`libgcc-11-dev-arm64-cross`、`linux-libc-dev-arm64-cross`、`binutils-aarch64-linux-gnu`） | 完整的 GCC / g++ 交叉工具链与 sysroot |
 | 开发机 | ALSA 开发包 | ARM64 `alsa/asoundlib.h` 与 `libasound.so` | `libasound2-dev:arm64` 或板端配套 sysroot |
@@ -215,8 +229,8 @@ export PATH="$HOME/opt/gcc-arm-9.2-2019.12-x86_64-aarch64-none-linux-gnu/bin:$PA
 sysroot 时，再设置 `CROSS_SYSROOT`，构建脚本会向直接编译和全部 CMake 子构建传递
 `--sysroot`。
 
-安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)；它用于配置页面和运行
-状态页面，不参与 C++ 交叉编译：
+安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)。下文使用它选择 Python
+3.12、准备 WeText 规则和同步页面依赖。
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -236,20 +250,15 @@ curl --proto '=https' --tlsv1.2 -sSf \
 export PATH="$HOME/.local/bin:$PATH"
 git xet install
 git clone https://huggingface.co/AXERA-TECH/models-for-asr-chain
-python3 scripts/fetch-cpu-frontend.py
-python3 scripts/fetch-m5-tts.py
-# Hojo NPU1 构建见 driver/tts/hojo/README.md
+uv run --no-project --python 3.12 python scripts/fetch-cpu-frontend.py
+uv run --no-project --python 3.12 python scripts/fetch-m5-tts.py
 
-# 创建 Python 3.12 虚拟环境并按 uv.lock 安装配置页面的依赖。
+# 如需在开发机运行配置页面，按 uv.lock 同步依赖。
 uv sync --locked
-# 构建板端 WeTextProcessing 动态库并生成中英文规则。
-./scripts/prepare-wetext.sh --arm64
 ```
 
-模型克隆完成后应存在
-`models-for-asr-chain/asr/sensevoice/sensevoice.axmodel`、
-`models-for-asr-chain/llm/qwen3-1.7b/`、`models-for-asr-chain/tts/hojo-npu1/models/` 和
-`models-for-asr-chain/tts/m5-npu1-int8/models/`，不能只有 Xet 指针文件。
+模型准备要求见「快速开始」第 1 步。ARM64 ONNX Runtime 默认放在 `build/deps/onnxruntime/`，
+也可用 `ONNXRUNTIME_ROOT` 指向已有的 SDK。WeText 板端动态库及中英文规则在选定工具链后准备。
 
 从板卡厂商提供的、与板端固件匹配的 SDK 包获取 `include/` 和 `lib/`。AX-Pi Pro
 可参考官方 [AX8850N BSP SDK](https://github.com/AXERA-TECH/ax650n_bsp_sdk)；下面的版本
@@ -280,16 +289,14 @@ ssh root@192.168.1.100 'sha256sum /soc/lib/libax_{engine,interpreter,sys}.so'
 
 ### 3. 交叉编译
 
-构建脚本的 SDK 环境变量名为 `AX650_SDK_ROOT`（AX8850 板端也使用这个名称）。
-沿用第 2 节已核对版本的 SDK，指定 ARM64 ALSA 库路径执行整体构建：
+整体构建脚本读取 `AX650_SDK_ROOT`。沿用第 2 节已核对版本的 SDK，下面任选一组
+交叉编译环境。使用 Multi-Arch 安装 ALSA 时，可指定头文件和 ARM64 库路径。
 
 ```bash
 test -d "$AX650_SDK_ROOT/include" && test -d "$AX650_SDK_ROOT/lib"
 export ALSA_INCLUDE_DIR=/usr/include
 export ALSA_LIBRARY=/usr/lib/aarch64-linux-gnu/libasound.so
-CC=aarch64-linux-gnu-gcc \
-CXX=aarch64-linux-gnu-g++ \
-./scripts/build.sh
+export CC=aarch64-linux-gnu-gcc CXX=aarch64-linux-gnu-g++
 ```
 
 使用板端配套工具链/sysroot 时，命令形式如下；编译器名称以实际工具链为准：
@@ -299,9 +306,7 @@ export PATH="$HOME/opt/gcc-arm-9.2-2019.12-x86_64-aarch64-none-linux-gnu/bin:$PA
 export AX650_SDK_ROOT="$HOME/opt/ax650n_bsp_sdk/msp/out"
 export CROSS_SYSROOT=/path/to/aarch64-sysroot
 # ALSA_SYSROOT 默认继承 CROSS_SYSROOT；也可单独指向另一个含 ALSA 的 sysroot。
-CC=aarch64-none-linux-gnu-gcc \
-CXX=aarch64-none-linux-gnu-g++ \
-./scripts/build.sh
+export CC=aarch64-none-linux-gnu-gcc CXX=aarch64-none-linux-gnu-g++
 ```
 
 Ubuntu 22.04/GCC 11 板端对应的命令形式为：
@@ -309,38 +314,35 @@ Ubuntu 22.04/GCC 11 板端对应的命令形式为：
 ```bash
 export AX650_SDK_ROOT=/path/to/sdk-synced-from-board-soc
 export CROSS_SYSROOT=/path/to/ubuntu-jammy-arm64-sysroot
-CC=aarch64-linux-gnu-gcc-11 \
-CXX=aarch64-linux-gnu-g++-11 \
-./scripts/build.sh
+export CC=aarch64-linux-gnu-gcc-11 CXX=aarch64-linux-gnu-g++-11
 ```
 
-构建结束后确认五个生产产物齐全，且可执行文件均为 AArch64：
+使用同一套工具链准备 WeText 板端动态库，再执行整体构建。
 
 ```bash
-test -x build/audio-pipeline
-test -x build/run-alsa-apm
-test -f build/libfastenhance.so
-test -x build/qwen3-worker
-test -x build/m5-tts-worker
-file build/audio-pipeline build/run-alsa-apm build/qwen3-worker build/m5-tts-worker
+./scripts/prepare-wetext.sh --arm64 && ./scripts/build.sh
 ```
 
-完整构建成功后，脚本自动在项目根目录生成
-`build_release_<YYYYMMDD-HHMMSS>_<12位Git提交号>.tar.gz`，日期时间使用开发机本地时区。
-存在已跟踪文件的未提交修改时，Git 版本后附 `-dirty`。包内保留 `build/` 目录结构，
-包含上述五个生产产物及 `build/VERSION`（完整 commit、Git 版本和带时区的构建日期），
-不包含 CMake 缓存、第三方源码、模型和配置。源码与配置应使用对应版本。
+检查发布所需的八个构建产物和 WeText 动态库。`file` 的 ELF 架构应为 AArch64。
+
+```bash
+artifacts=(audio-pipeline run-alsa-apm qwen3-worker hojo-tts-resident m5-tts-worker
+           libfastenhance.so libten-vad-cpu.so libonnxruntime.so.1 libwetext_processor_c.so)
+ls -l "${artifacts[@]/#/build/}"
+file "${artifacts[@]/#/build/}"
+```
+
+完整构建成功后，`Release packaged:` 会给出项目根目录中新包的路径。包内有上述产物、
+`build/VERSION`、相关许可证和声明、`build/wetext-notices.txt`，以及模型目录中四个 WeText
+归一化 FST。`build/VERSION` 记录完整提交、Git 版本和带时区的构建日期。SDK 源码、配置、
+CPU ONNX 和各板端推理模型按「快速开始」第 1 步一并准备。
 
 新包生成并通过可读性检查后，脚本会删除项目根目录中的历史 `build_release_*.tar.gz`
-及旧的 `build_release.tar.gz`，只保留本次生成的包。编译或打包失败时保留历史包；
-缺少 ALSA 或 AX SDK 导致组件跳过时不生成新包，也不清理历史包。
+及旧的 `build_release.tar.gz`，只保留本次生成的包。编译或打包失败时会保留历史包。
+缺少 ALSA 开发文件、AX SDK 或 ARM64 ONNX Runtime 时可能只编译部分目标，构建脚本会
+跳过打包。缺少 WeText 清单中的文件会导致打包失败。
 
-在对应版本的项目根目录解压即可恢复预编译产物，再按第 4–5 节部署、配置并运行：
-
-```bash
-# 项目根目录仅保留最新预编译包
-tar -xzf build_release_*.tar.gz
-```
+解压前按「快速开始」第 2 步核对包内版本，再按第 4–5 节部署、配置并运行。
 
 部署前还应检查运行库版本要求。下面输出中的最高版本不能高于板端提供的版本：
 
@@ -355,8 +357,8 @@ strings /usr/lib/aarch64-linux-gnu/libstdc++.so.6 2>/dev/null \
 ```
 
 若 `build.sh` 显示 `skipped run-alsa-apm`，说明 ALSA 头文件或 `ALSA_LIBRARY` 不正确；
-若显示 `skipped AX650 runtime components`，说明 `AX650_SDK_ROOT` 下缺少 `include/` 或
-`lib/`。这两种情况都不能部署完整实时链路。
+若显示 `skipped AX650 runtime components`，请核对 `AX650_SDK_ROOT` 下的 `include/` 和
+`lib/`。若显示 `skipped CPU frontend assets`，请准备好 ARM64 ONNX Runtime 后重新构建。
 
 ### 4. 准备板端并部署
 
@@ -384,7 +386,8 @@ TARGET_DIR=/opt/ax-audio-sdk \
 ./scripts/deploy-ax8850.sh
 ```
 
-脚本只传输变更的生产文件和模型，并在板端校验大小、SHA-256、动态库及运行依赖。
+脚本按大小和 SHA-256 增量传输生产文件及模型，随后在板端迁移配置、对 `run-alsa-apm`
+执行 `ldd`，并检查运行清单与 `uv`。
 若只能使用密码登录，可先在开发机安装 `sshpass`，再设置
 `SSH_PASSWORD='板端密码'`；不要把密码写入 README、脚本或 Git。
 
@@ -408,8 +411,8 @@ cd /opt/ax-audio-sdk
 ```
 
 浏览器访问 `http://<板端IP>:7870` 配置完整音频链路，WebRTC APM 子页面默认使用
-`7871` 端口。至少根据 `arecord -l`、`aplay -l` 的结果核对采集/播放设备、通道数和
-采样率，然后保存。配置写入 `config/sdk-config.yaml`，程序启动后修改不会实时生效，
+`7871` 端口。根据 `arecord -l`、`aplay -l` 的结果核对采集/播放设备和通道数，将两个
+采样率都设为 `48000` Hz 后保存。配置写入 `config/sdk-config.yaml`，程序启动后修改不会实时生效，
 需要重启主管线。页面默认监听所有网卡且没有登录认证，仅应暴露在可信局域网中。
 
 在板端终端 B 启动实时链路：
@@ -436,7 +439,7 @@ cd /opt/ax-audio-sdk
 | `scripts/build.sh` | 开发机 | 交叉编译生产组件到 `build/`；完整构建后生成含日期和 Git 版本的预编译包，并清理历史发布包。 |
 | `scripts/deploy-ax8850.sh` | 开发机 | 通过 SSH 增量部署生产白名单，校验文件并在板端执行依赖检查。 |
 | `scripts/migrate-config.sh` | 开发机或 AX8850 板端 | 迁移旧版模型路径和 TTS 配置，保留自定义设置并创建备份。 |
-| `scripts/check-target-deps.sh` | AX8850 板端 | 检查生产二进制、动态库、全部模型、`uv`、ALSA、播放工具和 MP3 编码器。 |
+| `scripts/check-target-deps.sh` | AX8850 板端 | 检查默认运行清单中的文件可读性和 `uv`，提示 ALSA、`aplay` 和 MP3 编码器的状态。 |
 | `scripts/start-ui.sh` | 开发机或 AX8850 板端 | 启动主配置页（默认 `7870`）和 APM 配置页（默认 `7871`）；只修改 YAML，不启动音频链路。 |
 | `scripts/run-target.sh` | AX8850 板端 | 设置运行时动态库路径，启动 C++ 主管线及状态页（默认 `7862`），并统一处理退出信号。 |
 | `scripts/clean-history.sh` | AX8850 板端 | 删除配置所指向的转录、LLM、TTS、临时音频、MP3 和说话人历史；不删除模型与配置。 |
@@ -455,7 +458,7 @@ audio-pipeline（C++）
         ├─ FastEnhance：48 kHz、512 samples/hop，实时降噪
         │       └─ 可选监听：增强音频经 stdin 回写 APM，输出到 ALSA 播放设备
         ├─ 63 tap 低通 + 3:1 抽取：48 kHz → 16 kHz
-        ├─ TEN-VAD：16 ms hop，独立低优先级 worker 和缓冲队列
+        ├─ TEN-VAD：默认 16 ms hop，独立 worker 和缓冲队列
         └─ 话段累积 → WAV 临时文件 → SenseVoice → transcript.txt + MP3
                                       └─ Cell 内净文本 → Qwen3（NPU2）→ llm.txt
                                                                └─ WeTextProcessing → 分段 → M5-TTS（NPU1）→ 流式 PCM
@@ -464,11 +467,11 @@ audio-pipeline（C++）
 
 | 层次 | 组件 | 主要职责 |
 | --- | --- | --- |
-| 设备/前端 | `driver/alsa_briage/run-alsa-apm` | 打开 ALSA、按 10 ms 调度、运行 WebRTC APM；`--stdout` 时向标准输出提供处理后的采集流。 |
+| 设备/前端 | `build/run-alsa-apm`（源码在 `driver/alsa_briage/`） | 打开 ALSA，逐 10 ms 处理 WebRTC APM。`--stdout` 输出处理后的左声道 PCM，采样率随采集配置。 |
 | 管线编排 | `framework/audio_pipeline.cpp` | 连接子进程、调度 FastEnhance/VAD/ASR、管理话段和退出冲刷。 |
-| 降噪 | `driver/ns` + `libfastenhance.so` | ONNX Runtime CPU，48 kHz STFT/ISTFT 与流式 GRU 状态。 |
-| KWS | `driver/kws` + `models-for-asr-chain/kws` | 降噪前的 75k 外部状态流式监听；在独立低优先级线程使用 ONNX Runtime CPU，有界队列拥塞时丢弃 KWS 旧帧并重置状态，主管线从不等待。 |
-| VAD | `build/libten-vad-cpu.so` | TEN-VAD 原有特征和状态通过 ONNX Runtime CPU 推理。 |
+| 降噪 | `driver/ns` + `driver/cpu/models/fastenhance_48k.onnx` | ONNX Runtime CPU，48 kHz STFT/ISTFT 与流式 GRU 状态。 |
+| KWS | `driver/kws` + `driver/cpu/models/kws_75k_streaming.onnx` | 降噪前的 75k 外部状态流式监听，在独立低优先级线程使用 ONNX Runtime CPU。队列拥塞时丢弃旧帧并重置状态。前端系数和标签来自 `models-for-asr-chain/kws`。 |
+| VAD | `build/libten-vad-cpu.so` + `driver/cpu/models/ten-vad.onnx` | 保留 TEN-VAD 的特征处理和循环状态，使用 ONNX Runtime CPU 推理。 |
 | ASR | `driver/asr/sensevoice` + `libax_asr_api.so` | 管线通过共享库直接调用 SenseVoice，绑定 NPU2（BIG 双核）。 |
 | LLM | `driver/llm` + `models-for-asr-chain/llm/qwen3-1.7b` | 可选的 Qwen3-1.7B AX8850/NPU2 常驻 worker。 |
 | TTS | `driver/tts/m5` + `models-for-asr-chain/tts/m5-npu1-int8` | 默认使用 M5-TTS，在 LITTLE/NPU1 合成并逐块送入 ALSA 队列。配置支持切换到 Hojo。 |
@@ -500,9 +503,9 @@ KWS 从 WebRTC APM 输出、FastEnhance 降噪输入之前旁路取音，在独�
 随包网络共有 **74,736 个可训练参数（约 75k）**，输出 8 类，类别 0/1 固定为
 `_silence_` 和 `_unknown_`。当前随包权重未充分训练，仅适合功能和性能冒烟测试；其
 验证集结果不能作为产品精度指标。用户应使用目标关键词、真实麦克风、噪声和远近场
-数据重新训练、验证并转换 AXModel。
+数据重新训练、验证并导出兼容的 float32 ONNX。
 
-替换模型时必须同步更新以下三个文件，不能只替换 `.axmodel`：
+替换模型时同步准备以下三个文件，并在同一份配置中更新路径。
 
 - `kws.model_path`：匹配 MFCC 配置和六个外部状态的 float32 ONNX。
 - `kws.frontend_path`：与训练时完全一致的窗函数、Mel、DCT 和归一化系数 `frontend.bin`。
@@ -514,8 +517,9 @@ KWS 从 WebRTC APM 输出、FastEnhance 降噪输入之前旁路取音，在独�
 改路径。后处理可在“KWS 监听”页面配置概率阈值、连续稳定帧数和触发冷却时间；只有
 消抖后的类别 2 及以上结果会写入终端及 `kws.output_file`。
 
-`run-alsa-apm --stdout` 与后续管线之间的接口是稳定的单声道 48 kHz、16-bit little
-endian 原始 PCM。启用 `fastenhance.monitor_enabled` 后，增强后的 PCM 由独立线程回写
+完整链路使用单声道 48 kHz、16-bit little endian 原始 PCM 连接 `run-alsa-apm --stdout`
+和 `audio-pipeline`。APM 输出遵循采集配置，完整链路的采集和播放均应设为 48 kHz。
+启用扬声器播放和 `fastenhance.monitor_enabled` 后，增强后的 PCM 由独立线程回写
 APM 的 reverse stream。TTS 的 24 kHz 单声道输出会转成 48 kHz；开启监听时与增强信号
 饱和相加，否则单独播放。最终信号既作为 AEC 播放参考，也送到
 `audio.playback.device`；播放线程异常不会改变 VAD/ASR 主数据流。
@@ -525,15 +529,19 @@ APM 的 reverse stream。TTS 的 24 kHz 单声道输出会转成 48 kHz；开启
 ```text
 .
 |--- config/
-|    |--- sdk-config.yaml             # 唯一运行配置
-|    |--- default-config.yaml         # 只读默认配置
+|    |--- sdk-config.yaml             # 默认运行配置，可通过 CONFIG 指定其他文件
+|    |--- default-config.yaml         # 迁移和首次部署使用的模板
 |    |--- aarch64-linux.ini           # 交叉编译约定
 |--- framework/
 |    |--- audio_pipeline.cpp          # C++ 主管线
 |    |--- configui/                    # Gradio 配置/运行状态页面和配置解析器
+|    |--- m5/                          # M5 流式调度、文本归一化和测试
 |--- driver/
 |    |--- alsa_briage/                 # ALSA + WebRTC APM 前端
 |    |--- apm/                         # 随 SDK 提供的 WebRTC APM 头文件/库
+|    |--- cpu/                         # CPU 前端构建、ONNX Runtime 头文件和模型
+|    |    |--- models/                 # FastEnhance、KWS、TEN-VAD 的 ONNX
+|    |--- kws/                         # CPU KWS 运行时
 |    |--- ns/                          # FastEnhance CPU C API 与 DSP
 |    |--- vad/                         # TEN-VAD CPU 源码与 C API
 |    |--- asr/
@@ -541,7 +549,9 @@ APM 的 reverse stream。TTS 的 24 kHz 单声道输出会转成 48 kHz；开启
 |    |--- llm/                          # Qwen3 runner、常驻 worker 与 AX-LLM 源码
 |    |--- tts/m5/                       # M5-TTS NPU1 常驻程序与上游资源清单
 |    |--- tts/hojo/                     # Hojo NPU1 运行器与构建依赖
-|--- models-for-asr-chain/
+|--- models-for-asr-chain/             # 独立模型仓库，放在项目根目录
+|    |--- kws/artifacts/ax650/         # CPU KWS 使用的 frontend.bin 和 labels.txt
+|    |--- campplus/                    # CAMPPlus AXModel
 |    |--- ns/
 |    |    |--- fastenhance/             # 旧版 FastEnhance AXModel
 |    |--- vad/
@@ -554,6 +564,7 @@ APM 的 reverse stream。TTS 的 24 kHz 单声道输出会转成 48 kHz；开启
 |    |    |--- hojo-npu1/                # Pulsar2 生成的 Hojo NPU1 模型
 |    |    |--- m5/                       # 上游 M5 模型和参考音频
 |    |    |--- m5-npu1-int8/             # 上游 NPU1 模型、INT8 主机权重和参考音频
+|    |    |--- wetext/                  # M5 使用的中英文归一化 FST
 |--- build/                            # 构建产物（不保证已预生成）
 |--- scripts/                          # 构建后检查、部署、启动和清理脚本
 ```
@@ -570,8 +581,9 @@ APM 的 reverse stream。TTS 的 24 kHz 单声道输出会转成 48 kHz；开启
 - 其他在 Linux ALSA 中显示为 `hw:*` 或 `plughw:*` 的 UAC 采集设备。
 
 如果设备同时提供播放端点，可以将其配置为 `audio.playback.device`，用于监听增强
-后的音频或提供 AEC 的播放参考。采集和播放采样率需要保持一致，当前链路最常用的
-输入格式是 48 kHz、单声道、S16_LE。
+后的音频或提供 AEC 的播放参考。完整链路使用 48 kHz S16_LE，采集和播放采样率均设为
+`48000`。默认配置使用双声道设备，APM 向主管线输出处理后的左声道。设备通道数按实际
+ALSA 能力配置。
 
 接入板端后先确认 ALSA 是否识别设备：
 
@@ -598,7 +610,7 @@ amixer -c '<播放声卡名>' sset 'DAC VOLUME' 150
 `DAC VOLUME` 的名称和取值范围依声卡而定，`150` 是已验证设备的参考值。
 
 根据实际枚举结果修改 `config/sdk-config.yaml` 中的
-`audio.capture.device`、`audio.capture.channels` 和采样率；若设备对精确硬件参数
+采集和播放设备、通道数和采样率。若设备对精确硬件参数
 有限制，可先使用 `plughw:*` 验证链路，再调整为稳定的 `hw:*` 配置。
 
 自制音频采集设备可以参考 `https://github.com/zzwang859/STM32F407_USB_Audio_48Khz_8ch_screen` 其中有完整的软硬件实现。
@@ -613,11 +625,11 @@ amixer -c '<播放声卡名>' sset 'DAC VOLUME' 150
 - 目标板 sysroot 中的 ALSA 头文件和 ARM64 `libasound.so`，用于生成
   `run-alsa-apm`；不能链接开发机的 x86_64 ALSA 库。
 - AX8850 Board SDK（包含 `include/`、`lib/`），用于构建 Qwen3、TTS 和 CAMPPlus 运行器。
-- ARM64 ONNX Runtime，用于 KWS、FastEnhance 和 TEN-VAD。
+- ARM64 ONNX Runtime，用于 KWS、FastEnhance 和 TEN-VAD。完整打包还需要 WeTextProcessing
+  板端动态库和中英文归一化规则。
 
-APM 预编译库已位于 `driver/apm`。没有 ALSA sysroot 时，构建脚本会跳过
-`run-alsa-apm`；没有有效 `AX650_SDK_ROOT` 时会跳过 AX8850 运行组件。两种情况都只是
-部分构建，不能视为完整实时链路编译成功。
+APM 预编译库已位于 `driver/apm`。可以使用系统安装的 ARM64 ALSA 开发包，也可以使用
+板端配套 sysroot。完整构建及发布条件见「详细细节」的「交叉编译」。
 
 ### Hojo 专用 ax-llm
 
@@ -640,29 +652,25 @@ Hojo 运行器使用下面这套源码与补丁，可随 `scripts/build.sh` 构�
 Qwen3 继续使用 `driver/llm/third_party/ax-llm`。两份运行时分别位于不同可执行进程，
 可以共存，但禁止把 Hojo 改回 Qwen3 的 ax-llm 构建目标。
 
-重新准备 Hojo 运行时源码时执行：
+全新检出的 SDK 已包含构建所用的 Hojo 源码。需要单独重建上游基线或审查补丁时，
+在 SDK 根目录执行以下命令，在临时目录检出上游并应用补丁。
 
 ```bash
-git clone --recursive https://github.com/AXERA-TECH/ax-llm.git \
-  driver/tts/hojo/third_party/ax-llm
-git -C driver/tts/hojo/third_party/ax-llm checkout \
-  dfc4ff38bc187de6e99464bcbf9ef4bfa4c11fb4
-git -C driver/tts/hojo/third_party/ax-llm submodule update --init --recursive
-git -C driver/tts/hojo/third_party/ax-llm apply \
-  ../patches/ax-llm-core.patch
+hojo_src="$(mktemp -d)/ax-llm"
+hojo_patch="$PWD/driver/tts/hojo/third_party/patches/ax-llm-core.patch"
+git clone https://github.com/AXERA-TECH/ax-llm.git "$hojo_src"
+git -C "$hojo_src" checkout --detach dfc4ff38bc187de6e99464bcbf9ef4bfa4c11fb4
+git -C "$hojo_src" submodule update --init --recursive
+sha256sum "$hojo_patch"
+git -C "$hojo_src" apply "$hojo_patch"
+git -C "$hojo_src" rev-parse HEAD
+git -C "$hojo_src" status --short
 ```
 
-编译前至少确认基线提交和补丁完整性：
-
-```bash
-git -C driver/tts/hojo/third_party/ax-llm rev-parse HEAD
-sha256sum driver/tts/hojo/third_party/patches/ax-llm-core.patch
-git -C driver/tts/hojo/third_party/ax-llm status --short
-```
-
-应用补丁后，最后一条命令应只显示 `LLM.cpp`、`LLM.hpp`、
+在临时检出应用补丁后，最后一条命令应只显示 `LLM.cpp`、`LLM.hpp`、
 `ax_model_runner_ax650.cpp` 和 `ax_model_runner_ax650.hpp` 四个文件被修改。
-升级或替换 Hojo 的 ax-llm 时，必须重新移植补丁，并通过常驻进程连续合成及完整
+SDK 中的 Hojo 源码还包含 NPU1 绑核改动。升级或替换 Hojo 的 ax-llm 时，应同时移植
+补丁和该集成改动，并通过常驻进程连续合成及完整
 `ASR → Qwen3 → Hojo` 链路测试后才能使用。
 
 ### 构建命令
@@ -671,27 +679,22 @@ git -C driver/tts/hojo/third_party/ax-llm status --short
 cd ax-audio-sdk
 
 # 推荐显式指定板端 SDK、完整 sysroot 和 C/C++ 编译器；版本以板端用户态为准
-AX650_SDK_ROOT=/path/to/ax650-board-sdk \
-CROSS_SYSROOT=/path/to/aarch64-sysroot \
-CC=aarch64-linux-gnu-gcc-11 \
-CXX=aarch64-linux-gnu-g++-11 \
-./scripts/build.sh
-
-# 若编译器自带且能自动定位 sysroot，只需另行提供 ALSA sysroot
-AX650_SDK_ROOT=/path/to/ax650-board-sdk \
-ALSA_SYSROOT=/path/to/aarch64-sysroot-with-alsa \
-CC=aarch64-none-linux-gnu-gcc \
-CXX=aarch64-none-linux-gnu-g++ \
-./scripts/build.sh
+export AX650_SDK_ROOT=/path/to/ax650-board-sdk
+export CROSS_SYSROOT=/path/to/aarch64-sysroot
+export CC=aarch64-linux-gnu-gcc-11 CXX=aarch64-linux-gnu-g++-11
+./scripts/prepare-wetext.sh --arm64 && ./scripts/build.sh
 ```
 
-构建成功后通常应有：
+若编译器自带 sysroot，可沿用「交叉编译」中的相应环境设置。完整产物和发布包的核对方法
+见该节。直接在 CMake 或 IDE 中配置 Qwen3 时，用 `AX650_SDK_DIR` 指向含 `include/`
+和 `lib/` 的板端 SDK，并传入 AArch64 工具链文件。
 
-- `build/audio-pipeline`
-- `build/run-alsa-apm`
-- `build/libfastenhance.so`
-- `build/qwen3-worker`
-- `build/m5-tts-worker`
+```bash
+cmake -S driver/llm -B build/qwen3-worker-standalone \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/driver/llm/toolchains/ax650-aarch64.cmake" \
+  -DAX650_SDK_DIR=/path/to/ax650-board-sdk
+cmake --build build/qwen3-worker-standalone --target qwen3-worker -j2
+```
 
 FastEnhance 也可以单独重建：
 
@@ -707,10 +710,14 @@ CXX=aarch64-linux-gnu-g++ ./driver/ns/build-fastenhance.sh
 
 `scripts/deploy-ax8850.sh` 只处理生产运行白名单，并用文件大小和 SHA-256 比较
 开发机与板端文件；已存在且内容相同的模型不会重复传输。变更文件先写入板端同目录
-的临时文件，校验成功后再原子替换，传输中断不会破坏原文件。部署完成后会在板端
-执行依赖检查。默认目标为 `root@10.126.29.18`，目标目录为 `/root/asr-chain`，均可
-通过环境变量覆盖。默认 `DEPLOY_CONFIG=preserve`，会保留板端音频设备和运行参数；旧
-配置缺少 KWS 段时只补齐该段，并保存 `config/sdk-config.yaml.pre-kws.bak`：
+的临时文件，校验成功后再原子替换。随后在板端迁移配置，对 `build/run-alsa-apm` 执行
+`ldd`，再运行 `check-target-deps.sh`。默认目标为 `root@10.126.29.18`，目标目录为
+`/root/asr-chain`，均可通过环境变量覆盖。
+
+默认 `DEPLOY_CONFIG=preserve` 会以板端现有配置为基础迁移。首次部署从默认模板创建运行
+配置。旧配置中的出厂 CPU 模型路径、TTS 资源路径和部分旧默认值会更新，缺少的 KWS 段
+及新增 ASR/TTS 参数会补齐。迁移按实际修改创建相应备份，例如 `.pre-kws.bak` 和
+`.pre-m5-npu1-int8.bak`。部署后可查看迁移输出确认修改。
 
 ```bash
 TARGET=root@192.168.1.20 \
@@ -732,19 +739,27 @@ DEPLOY_CONFIG=replace SSH_PASSWORD='***' ./scripts/deploy-ax8850.sh
 
 ### 手动部署
 
-建议直接使用 `scripts/deploy-ax8850.sh` 的生产白名单。手动部署时不要遗漏以下
-运行时文件：
+建议直接使用 [自动部署脚本](scripts/deploy-ax8850.sh)。手动部署时从同一版本的 SDK、
+构建产物和已准备好的模型中复制运行文件，保持以下相对路径。
 
 ```text
 build/audio-pipeline
 build/run-alsa-apm
 build/libfastenhance.so
 build/qwen3-worker
+build/hojo-tts-resident
 build/m5-tts-worker
 driver/apm/lib/libwebrtc-audio-processing-2.so.1
 build/libten-vad-cpu.so
 build/libonnxruntime.so.1
 driver/asr/sensevoice/lib/libax_asr_api.so
+config/default-config.yaml
+config/sdk-config.yaml                         # 有自定义板端配置时保留现有文件
+scripts/{run-target,check-target-deps,migrate-config,clean-history,start-ui}.sh
+.python-version
+pyproject.toml
+uv.lock
+framework/configui/{apm-config-ui,sdk-config-ui,runtime-ui}.py
 driver/cpu/models/fastenhance_48k.onnx
 driver/cpu/models/ten-vad.onnx
 driver/cpu/models/kws_75k_streaming.onnx
@@ -756,20 +771,33 @@ models-for-asr-chain/llm/qwen3-1.7b/{config.json,post_config.json,qwen3_tokenize
   model.embed_tokens.weight.bfloat16.bin,qwen3_post.axmodel,
   qwen3_p128_l0_together.axmodel ... qwen3_p128_l27_together.axmodel}
 driver/tts/m5/npu1-model-manifest.txt
-models-for-asr-chain/tts/m5-npu1-int8/{samples/aslp_default_voice.wav,LICENSE,NOTICE}
-models-for-asr-chain/tts/m5-npu1-int8/models/{*.axmodel,assets/*}
+driver/tts/m5/wetext-runtime-files.txt
+driver/tts/hojo/runtime-files.txt
 ```
 
-板端首次运行前执行：
+再按以下三个清单补充资源。即使选择 M5-TTS，默认依赖检查也会检查 Hojo 条目。
+
+- [M5 NPU1 模型清单](driver/tts/m5/npu1-model-manifest.txt)。第三列路径相对于
+  `models-for-asr-chain/tts/m5-npu1-int8/`，含模型、权重、参考音频和许可文件。
+- [WeText 运行清单](driver/tts/m5/wetext-runtime-files.txt)。路径相对于 SDK 根目录，含
+  `build/libwetext_processor_c.so`、许可说明和四个中英文 FST。
+- [Hojo 运行清单](driver/tts/hojo/runtime-files.txt)。路径相对于 SDK 根目录，含 NPU1 模型及
+  配套资源。如果准备了积压提示音，一并复制 `models-for-asr-chain/tts/hojo/notices/*.wav`。
+
+手动复制运行库和模型时，随包已有的 ONNX Runtime、TEN-VAD 和 M5 许可证及声明也按原路径保留。
+
+板端首次运行前，按「准备板端并部署」安装 `uv` 等依赖，再执行迁移和检查。
 
 ```bash
 cd /opt/ax-audio-sdk                 # 按实际目录修改
-chmod +x build/* scripts/*.sh
+chmod +x build/{audio-pipeline,run-alsa-apm,qwen3-worker,hojo-tts-resident,m5-tts-worker} scripts/*.sh
+./scripts/migrate-config.sh
 ./scripts/check-target-deps.sh
 ```
 
-检查脚本会验证动态库、模型、`libasound`、`aplay` 和 MP3 编码器。目标系统自带的
-精简 FFmpeg 可能没有 `libmp3lame`；可安装 ARM64 `lame`：
+检查脚本验证固定清单中的文件可读，并检查 `uv`。ALSA 库、`aplay` 和 MP3 编码器缺失时
+会告警。动态库能否在目标板加载还需结合 `ldd` 和运行日志确认。若系统的精简 FFmpeg
+没有 `libmp3lame`，可安装板端 `lame`。
 
 ```bash
 apt-get update && apt-get install -y lame
@@ -779,7 +807,8 @@ apt-get update && apt-get install -y lame
 
 ### 实时运行
 
-确认 `config/sdk-config.yaml` 中的 ALSA 设备、采样率和通道数与板端声卡一致后：
+确认 `config/sdk-config.yaml` 中的 ALSA 设备、通道数与声卡一致，且采集和播放都为
+`48000` Hz，然后启动。
 
 ```bash
 cd /opt/ax-audio-sdk
@@ -816,8 +845,9 @@ export LD_LIBRARY_PATH="$PWD/build:$PWD/driver/apm/lib:$PWD/driver/vad/lib:$PWD/
 ./build/audio-pipeline --config config/sdk-config.yaml
 ```
 
-停止时按 `Ctrl+C`。程序会停止 APM 子进程、等待 VAD/结果 worker，并冲刷最后一个
-未满阈值的话段。
+停止时按 `Ctrl+C`。主管线走中止分支，等待已入队的 VAD 和结果任务收尾，随后停止 APM
+子进程。尚未提交的话段可能丢失。文件输入自然读到 EOF 时，主管线才会冲刷尾部缓冲和
+已累积的有效语音。
 
 ### 仅运行 APM 前端
 
@@ -827,8 +857,9 @@ export LD_LIBRARY_PATH="$PWD/build:$PWD/driver/apm/lib:$PWD/driver/vad/lib:$PWD/
 ./build/run-alsa-apm config/sdk-config.yaml
 ```
 
-该模式监听处理后的音频并播放到配置的播放设备。`--stdout` 为管线内部接口，输出
-二进制 PCM，不要与终端交互使用：
+启用 `runtime.playback_enabled` 时，该模式把处理后的音频播放到配置设备。独立 APM 支持
+8/16/32/48 kHz，采集与播放采样率须一致。`--stdout` 输出与采集配置同采样率的单声道
+二进制 PCM，可重定向到文件。
 
 ```bash
 ./build/run-alsa-apm --stdout config/sdk-config.yaml > /tmp/capture.pcm
@@ -851,21 +882,23 @@ runtime:
 
 ## 7. 配置要点
 
-所有字段都在 `config/sdk-config.yaml`。修改后需重启管线才会生效。
+默认使用 `config/sdk-config.yaml`。也可通过 `CONFIG` 为 `run-target.sh` 和 `start-ui.sh`
+指定配置文件。修改后需重启管线才会生效。
 
 | 配置组 | 关键字段 | 说明 |
 | --- | --- | --- |
-| `audio` | `capture.device`、`playback.device`、`*_sample_rate_hz`、`*_channels` | APM 支持 8/16/32/48 kHz；采集和播放采样率必须一致。常用输入为 48 kHz 单声道。 |
+| `audio` | `capture.device`、`playback.device`、`capture.sample_rate_hz`、`playback.sample_rate_hz`、各自的 `channels` | 完整链路采集和播放都设为 `48000`。独立 APM 支持 8/16/32/48 kHz，且采集与播放采样率相同。 |
 | `buffers` | `period_ms`、`alsa_buffer_ms`、`application_buffer_ms` | ALSA 周期、设备缓冲和应用队列。板端出现丢帧时优先增大应用缓冲。 |
 | `apm` | `aec`、`ns`、`agc1`、`agc2`、`gain_adjustment` | WebRTC 前端处理。AEC 需要正确的播放参考和设备时延。 |
-| `fastenhance` | `enabled`、`model_path`、`library`、`monitor_enabled` | `library` 必须指向 `libfastenhance.so`；监听/扬声器回放由 `monitor_enabled` 控制。 |
+| `fastenhance` | `enabled`、`model_path`、`library`、`monitor_enabled` | 默认加载 `build/libfastenhance.so`。启用扬声器播放时，`monitor_enabled` 控制增强音频是否进入播放混音。 |
+| `kws` | `enabled`、`model_path`、`frontend_path`、`labels_path`、`threshold`、`stable_frames`、`cooldown_ms` | 降噪前旁路使用 CPU ONNX 监听。默认模型位于 `driver/cpu/models/`，前端系数和标签位于独立模型目录。 |
 | `vad` | `library`、`model_path`、`hop_ms`、`threshold`、`min_speech_ms` | TEN-VAD 在 CPU 上运行，控制语音判定和话段切分。 |
 | `campplus` | `enabled`、`logging_enabled`、`model_path`、`min_cluster_size`、`merge_cosine`、`speaker_match_threshold` | 启用后按 1.5 s 窗口/0.75 s 步长提取 embedding，话段结束后统一使用 `merge_cosine` 进行凝聚式聚类，再与 `speaker_table_path` 中的长期说话人中心匹配。每个 WAV 同时生成 `<WAV文件名>.joins.txt`，记录 VAD 去除静音后各段语音的拼接点（16 kHz 样本索引和毫秒位置）。一个 embedding 窗口覆盖一个拼接点时，拼接点位于前半窗则清零其前部、位于后半窗则清零其后部；覆盖至少两个拼接点时，清零首个拼接点之前和最后一个拼接点之后的数据。聚类后的 speaker 变化边界吸附到最近的拼接点。`logging_enabled` 将聚类详情追加到 `/tmp/ax-audio-sdk/campplus.log`，不在终端打印。 |
-| `asr` | `library`、`runner`、`model_path`、`language` | SenseVoice 资源目录应指向 `models-for-asr-chain/asr`（适配器会追加 `sensevoice/`）；`npu_core` 固定为 `1`。`language` 支持 `auto`（自动识别）、`zh`（中文）、`en`（英文）、`yue`（粤语）、`ja`（日语）和 `ko`（韩语）。 |
+| `asr` | `library`、`model_path`、`language`、`npu_core` | 主管线直接加载 SenseVoice 共享库。资源目录应指向 `models-for-asr-chain/asr`，适配器会追加 `sensevoice/`。`npu_core` 固定为 `1`，对应 BIG/NPU2。`language` 默认 `zh`，另支持 `auto`、`en`、`yue`、`ja` 和 `ko`。 |
 | `llm` | `enabled`、`model_path`、`system_prompt`、`stream_tokens`、`npu_lock_file` | Qwen3 与 SenseVoice 使用 NPU2。`stream_tokens` 控制终端逐 token 日志，启用 TTS 时流式文本始终可用。`queue_capacity` 控制待处理输入切片的 Cell FIFO，`0` 表示无界。 |
 | `m5_tts` | `enabled`、`runner`、`model_path`、`npu_lock_file`、`prompt_wav`、`prompt_text`、`max_frames`、`keep_wav`、`output_dir`、`playback_gain`、`text_normalization`、`normalizer_library`、`normalizer_model_dir` | 流式播报需要启用 Qwen3。默认开启 WeTextProcessing 口语化。NPU1 锁由 M5 与可选的 CAMPPlus 共用，须与 NPU2 锁不同。参考 WAV 最长 4.8 秒，转写须与参考音频匹配。 |
 | `hojo_tts` | `enabled`、`model_path`、`npu_lock_file`、`english_voice`、`chinese_voice`、`keep_wav` | Hojo NPU1 按段输出 WAV。 |
-| `output` | `temp_dir`、`text_file`、`mp3_dir`、`mp3_encoder` | WAV 是识别和编码的临时输入；成功编码后删除。没有可用 MP3 编码器时会保留转录并跳过 MP3。 |
+| `output` | `temp_dir`、`text_file`、`mp3_dir`、`mp3_encoder` | WAV 是识别和编码的临时输入。成功编码或找不到可用编码器时删除临时 WAV，编码执行失败时保留 WAV。 |
 | `runtime` | `input`、`input_wav`、`file_input_mode`、`apm_binary`、`playback_enabled` | `input` 可选 `alsa`/`file`，文件模式可选 `realtime`/`batch`。`playback_enabled` 控制 ALSA 扬声器输出。关闭后 M5 仍可合成并更新最新 WAV。 |
 
 需要让 SenseVoice 自动判断输入语音的语言时，在 Gradio 的“默认语言”中填写 `auto`，或者直接修改配置：
@@ -884,7 +917,7 @@ asr:
 中文字符时，在文本前附加 `llm.zh_to_en_prompt` 并为输出添加 `[en]`；否则按英文处理，
 附加 `llm.en_to_zh_prompt` 并为输出添加 `[zh]`。附加提示词可在 Gradio 页面中修改。
 两个方向还会自动附加对应语言的“只输出译文，禁止解释、分析、前缀、引号和思考过程”约束。
-非翻译模式默认使用简洁语音助手提示词。
+随附配置默认开启翻译模式。关闭后使用配置中的语音助手提示词。
 
 ASR 进入 LLM 前先移除元数据，再按 Unicode 统计非空白字符。只有字符数严格大于
 `llm.min_asr_characters`（默认 5），并且标点/符号占比严格小于
@@ -954,8 +987,9 @@ scp config/sdk-config.yaml root@192.168.1.20:/opt/ax-audio-sdk/config/sdk-config
 
 ## 9. 输出、日志与排障
 
-- 转录文本追加写入 `output.text_file`，格式为带起止墙钟时间戳的一行文本：
-  `[YYYYMMDD-HH-MM-SS-mmm --> YYYYMMDD-HH-MM-SS-mmm] 识别结果`。
+- 转录文本追加写入 `output.text_file`。普通话段格式为
+  `[YYYYMMDD-HH-MM-SS-mmm --> YYYYMMDD-HH-MM-SS-mmm] 识别结果`。CAMPPlus 产生说话人分段时，
+  每段以 `说话人ID@时间 识别结果` 写入。MP3 仍按整个 VAD 话段归档。
 - 话段 WAV 临时写入 `output.temp_dir`；MP3 写入 `output.mp3_dir`，文件名包含起止时间。
 - 启用 LLM 后，提示和完整响应追加到 `llm.output_file`；启用
   `llm.stream_tokens` 时，每个 token 还会通过 `[llm:stream]` 回调即时写到运行日志。
@@ -982,7 +1016,8 @@ scp config/sdk-config.yaml root@192.168.1.20:/opt/ax-audio-sdk/config/sdk-config
   采样率、通道数和 `libasound.so`。
 - 增强监听无声：确认 `fastenhance.monitor_enabled: true`，观察日志中的
   `monitor stdin received`、`playback zero-filled` 和 FastEnhance 首次 hop 错误。
-- 没有 MP3：安装 `lame` 或带 `libmp3lame` 的 FFmpeg；编码失败时对应 WAV 会保留在临时目录。
+- 没有 MP3 时，检查是否已安装 `lame` 或带 `libmp3lame` 的 FFmpeg。找不到可用编码器时，
+  主管线保留转录、跳过 MP3 并删除临时 WAV。编码器运行失败时，临时 WAV 会保留。
 
 清理历史输出（不会删除配置和模型）：
 
@@ -999,8 +1034,8 @@ DRY_RUN=1 ./scripts/clean-history.sh
 
 ## 10. 已知限制与后续方向
 
-- `kws.enabled` 默认开启。当前示例权重在安静环境下仍会持续输出识别结果（部署评估实测约
-  15 次/分），仅用于验证链路集成。仅需 ASR/LLM/TTS 时可设 `kws.enabled: false`；
+- `kws.enabled` 默认开启。示例权重仅用于验证链路集成，安静环境中也可能误触发。此前一次
+  部署评估记录约 15 次/分，实际频率随模型、输入和阈值变化。仅需 ASR/LLM/TTS 时可设 `kws.enabled: false`；
   需要评估时建议 `kws.threshold: 0.95`、`kws.stable_frames: 5`，这些设置不能替代充分训练。
 - `output.max_mp3_storage_mb` 已纳入配置解析，但当前结果 worker 不会自动按容量淘汰旧 MP3；
   可通过 `scripts/clean-history.sh` 手动清理输出目录。
